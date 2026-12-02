@@ -7,6 +7,7 @@ import { loginView, signupView, setPasswordView, accountView } from './features/
 import { homeView, classView } from './features/home.js';
 import { adminView } from './features/admin.js';
 import { checkView } from './features/check.js';
+import { seatEditorView, seatsDirty } from './features/seats.js';
 
 const APP_NAME = (window.LINK_CONFIG && window.LINK_CONFIG.APP_NAME) || '모두의 이음';
 document.title = APP_NAME;
@@ -50,6 +51,7 @@ function shell(active, content) {
     h('nav', { class: 'topnav', 'aria-label': '주 메뉴' }, items.map((n) => navLink(n, 'topnav-link'))),
     h('div', { class: 'top-actions' },
       u.role !== 'STUDENT' ? toggleBtn(protect ? '코드명 보호' : '실명 보기', 'shield', 'eye', protect, () => {
+        if (seatsDirty() && !window.confirm('저장하지 않은 좌석 변경이 사라집니다. 계속할까요?')) return;
         store.set({ protect: !store.state.protect });
         toast(store.state.protect ? '코드명 보호 모드: 실명을 가립니다' : '실명 보기: 화면 공유 전에 다시 켜 주세요');
         resolve();
@@ -98,6 +100,7 @@ route('/set-password', () => (store.state.token ? setPasswordView(ctx) : go('/lo
 route('/account', needAuth(() => accountView(ctx)));
 route('/home', needAuth(() => homeView(ctx)));
 route('/class/:id', needAuth((p) => classView(ctx, p.id), ['SUPER', 'TEACHER']));
+route('/class/:id/seats', needAuth((p) => seatEditorView(ctx, p.id), ['SUPER', 'TEACHER']));
 route('/cockpit', needAuth(() => shell('/cockpit', later('수업 콕핏', '2차', '신호등·레이더·분담·댓글·3분 마무리를 이 화면에서 기록합니다.')), ['SUPER', 'TEACHER']));
 route('/activities', needAuth(() => shell('/activities', later('활동', '3차', '문항은행·활동 만들기·학생 풀이가 이 화면에 들어옵니다.'))));
 route('/insights', needAuth(() => shell('/insights', later('분석', '4차', '구간 히트맵·신호/태그 막대·학생 타임라인 등이 들어옵니다.')), ['SUPER', 'TEACHER']));

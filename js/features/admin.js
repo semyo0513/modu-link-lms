@@ -5,6 +5,7 @@ import { go } from '../router.js';
 import { h, icon, mount, loading, empty, errorBox, field, select, busy, toast, modal, confirmBox,
   badge, roleKo, statusKo, fmtTime, nameEl, maskEmail, copyText } from '../ui.js';
 import { checkPanel } from './check.js';
+import { rosterTools } from './roster-io.js';
 
 const TABS = [
   ['pending', '승인 대기'], ['users', '사용자'], ['subjects', '과목'], ['classes', '학급'], ['diag', '연결 점검'], ['data', '예시 데이터·백업']
@@ -98,7 +99,11 @@ function usersTab(box) {
     const search = h('input', { type: 'search', placeholder: '이름·이메일·학생 코드 검색', 'aria-label': '검색', value: q, oninput: (e) => { q = e.target.value; draw(); } });
     const rs = select([['', '모든 역할'], ['SUPER', '슈퍼관리자'], ['TEACHER', '교사'], ['STUDENT', '학생']], roleF, { 'aria-label': '역할 필터', onchange: (e) => { roleF = e.target.value; draw(); } });
     const ss = select([['', '모든 상태'], ['APPROVED', '승인됨'], ['PENDING', '승인 대기'], ['DISABLED', '비활성'], ['REJECTED', '거절됨']], statusF, { 'aria-label': '상태 필터', onchange: (e) => { statusF = e.target.value; draw(); } });
-    mount(box, h('div', { class: 'toolbar' }, search, rs, ss, h('span', { class: 'muted small', text: '전체 ' + users.length + '명' })), listBox,
+    mount(box,
+      h('details', { class: 'card' }, h('summary', { text: '계정 일괄 등록(CSV) — 학급 지정 없이 계정만 만들기' }),
+        rosterTools({ onDone: reload }),
+        h('p', { class: 'hint', text: '학급에 바로 넣으려면 관리 → 학급 → 구성원 화면에서 올리세요.' })),
+      h('div', { class: 'toolbar' }, search, rs, ss, h('span', { class: 'muted small', text: '전체 ' + users.length + '명' })), listBox,
       h('p', { class: 'hint', text: '시트에서 직접 등록: Accounts 시트에 email·name·role(TEACHER/STUDENT)을 적고 temp_pw 칸에 아무 글자나 입력하면, 그 글자로 로그인해 새 비밀번호를 정합니다.' }));
     draw();
   });
@@ -228,12 +233,15 @@ function classDetail(box, classId) {
       h('a', { href: '#/admin/classes', class: 'back' }, icon('back', 18), '학급 목록'),
       h('div', { class: 'page-head' }, h('div', null, h('p', { class: 'eyebrow', text: c.subject_name }), h('h2', { class: 'page-title', text: c.title })),
         h('div', { class: 'row-actions' },
-          h('button', { class: 'btn', onclick: () => memberForm({ class_id: classId }, reload) }, icon('plus', 18), '구성원 추가'),
-          h('button', { class: 'btn primary', onclick: () => importForm(classId, reload) }, '명단 붙여넣기'))),
+          h('a', { class: 'btn', href: '#/class/' + encodeURIComponent(classId) + '/seats' }, icon('grid', 18), '좌석 편집'),
+          h('button', { class: 'btn', onclick: () => memberForm({ class_id: classId }, reload) }, icon('plus', 18), '구성원 추가'))),
+      h('div', { class: 'card' }, h('h3', { class: 'card-title', text: '명렬 일괄 등록(CSV)' }),
+        rosterTools({ classId, classTitle: c.title, members, onDone: reload }),
+        h('p', { class: 'hint', text: '양식을 내려받아 엑셀에서 채운 뒤 CSV로 저장해 올리세요. ‘현재 명렬’을 내려받아 좌석을 고쳐 다시 올려도 됩니다.' })),
       h('div', { class: 'card' }, h('h3', { class: 'card-title', text: '교사 ' + teachers.length + '명' }),
         teachers.length ? table(teachers) : empty('교사가 없습니다', '구성원 추가에서 담당교사·협력교사를 지정하세요.')),
       h('div', { class: 'card' }, h('h3', { class: 'card-title', text: '학생 ' + students.length + '명' }),
-        students.length ? table(students) : empty('학생이 없습니다', '명단 붙여넣기로 한 번에 등록할 수 있습니다.')),
+        students.length ? table(students) : empty('학생이 없습니다', '위의 ‘CSV 올리기’로 한 번에 등록할 수 있습니다.')),
       past.length ? h('details', { class: 'card' }, h('summary', { text: '종료된 구성원 ' + past.length + '명(인계 기록)' }), table(past)) : null,
       h('p', { class: 'hint', text: '교사가 바뀌면: 기존 교사의 종료일을 입력하고 새 교사를 추가합니다. 기록은 지워지지 않습니다.' }));
   });
@@ -261,31 +269,6 @@ async function memberForm(m, reload) {
     if (isNew) await call('member.save', { ...p, class_id: m.class_id, email: f.email.value.trim() });
     else await call('member.save', { ...p, member_id: m.member_id });
     toast('저장했습니다'); reload();
-  } catch (e) { toast(e.message, 'error'); }
-}
-
-async function importForm(classId, reload) {
-  const ta = h('textarea', { rows: '10', class: 'mono', placeholder: 'student01@school.kr, 홍길동, 학생, 1, 1\nteacher@school.kr, 김선생, 협력교사' });
-  const ok = await modal('명단 붙여넣기', h('div', null,
-    h('p', { class: 'small', text: '한 줄에 한 명: 이메일, 이름, [학급역할], [좌석행], [좌석열] — 쉼표나 탭(스프레드시트 복사)으로 구분합니다.' }),
-    h('p', { class: 'hint', text: '학급역할을 비우면 학생입니다. 계정이 없는 사람은 승인된 계정을 만들고 임시 비밀번호를 발급합니다.' }),
-    field('명단', ta)),
-  [{ label: '취소', value: false }, { label: '등록', value: true, primary: true }]);
-  if (!ok || !ta.value.trim()) return;
-  try {
-    const r = await call('members.import', { class_id: classId, text: ta.value });
-    const withTemp = r.results.filter((x) => x.temp_pw);
-    const fails = r.results.filter((x) => !x.ok);
-    const csv = 'email,temp_password\n' + withTemp.map((x) => x.email + ',' + x.temp_pw).join('\n');
-    await modal('등록 결과', h('div', null,
-      h('p', { text: '구성원 ' + r.added + '명 추가 · 새 계정 ' + r.accounts + '개' + (fails.length ? ' · 실패 ' + fails.length + '줄' : '') }),
-      fails.length ? h('ul', { class: 'list small' }, fails.map((x) => h('li', { class: 'list-row error-text', text: x.line + '줄 ' + x.email + ': ' + x.note }))) : null,
-      withTemp.length ? [
-        h('p', { class: 'small', text: '새 계정의 임시 비밀번호(이 창을 닫으면 다시 볼 수 없습니다 — 필요하면 사용자 메뉴에서 재발급):' }),
-        h('div', { class: 'table-wrap' }, h('table', { class: 'table compact' },
-          h('tbody', null, withTemp.map((x) => h('tr', null, h('td', { class: 'sensitive', text: x.email }), h('td', null, h('code', { class: 'sensitive', text: x.temp_pw }))))))),
-        h('button', { class: 'btn sm', onclick: () => copyText(csv) }, icon('copy', 16), '전체 복사(CSV)')] : null));
-    reload();
   } catch (e) { toast(e.message, 'error'); }
 }
 

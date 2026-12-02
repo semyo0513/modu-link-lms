@@ -312,3 +312,80 @@ test('A10: 코드와 화면에 금지 용어 0건', () => {
   const hits = files.filter((f) => fs.readFileSync(f, 'utf8').includes(banned));
   assert.deepEqual(hits, []);
 });
+
+test('명렬 CSV 등록: 학급 구성원·계정만·기존 구성원 수정·오류 줄', () => {
+  const { env, owner } = boot();
+  const tok = superToken(env, owner);
+  const subj = env.sheetRows('Subjects')[0].subject_id;
+  const c1 = ok(env.call('class.save', { title: '1-1', subject_id: subj }, tok)).class_id;
+  const r1 = ok(env.call('members.import', { class_id: c1, rows: [
+    { email: 'a@s.kr', name: '가', seat_row: '1', seat_col: '1' },
+    { email: 'b@s.kr', name: '나', seat_row: '1', seat_col: '1' },          // 같은 자리
+    { email: 'c@s.kr', name: '다', seat_row: '2' },                         // 열 없음
+    { email: 'A@s.kr', name: '가2' },                                      // 파일 내 중복
+    { email: 't@s.kr', name: '교', class_role: '담당교사', seat_row: '3', seat_col: '3' }
+  ] }, tok));
+  assert.equal(r1.added, 2);
+  assert.equal(r1.failed, 3);
+  assert.match(r1.results[1].note, /이미 다른 학생 자리/);
+  const tMem = env.sheetRows('Members').find((m) => m.email === 't@s.kr');
+  assert.equal(tMem.member_role, 'TEACHER');
+  assert.equal(tMem.seat_row, '', '교사는 좌석 없음');
+  // 다시 올리면: 기존 구성원 좌석 수정, 중복 추가 없음
+  const r2 = ok(env.call('members.import', { class_id: c1, rows: [{ email: 'a@s.kr', name: '가', seat_row: '2', seat_col: '2' }, { email: 'b@s.kr', name: '나', seat_row: '1', seat_col: '1' }] }, tok));
+  assert.equal(r2.updated, 1);
+  assert.equal(r2.added, 1);
+  assert.equal(r2.accounts, 0, '기존 계정은 새로 만들지 않음');
+  assert.equal(env.sheetRows('Members').filter((m) => m.email === 'a@s.kr').length, 1);
+  // 역할이 맞지 않으면 거부
+  const r3 = ok(env.call('members.import', { class_id: c1, rows: [{ email: 'a@s.kr', name: '가', class_role: '협력교사' }] }, tok));
+  assert.match(r3.results[0].note, /역할/);
+  // 학급 없이 계정만
+  const r4 = ok(env.call('members.import', { rows: [{ email: 'z@s.kr', name: '제트', class_role: '협력교사' }] }, tok));
+  assert.equal(r4.accounts, 1);
+  assert.equal(r4.added, 0);
+  assert.equal(env.sheetRows('Accounts').find((a) => a.email === 'z@s.kr').role, 'TEACHER');
+  fail(env.call('members.import', { rows: new Array(301).fill({ email: 'x@x.kr' }) }, tok), 'INVALID');
+});
+
+test('좌석 배치 저장: 권한·통로·중복·미지정·학급 설정 변경 후 유지', () => {
+  const { env, owner } = boot();
+  const tok = superToken(env, owner);
+  const d = ok(env.call('seedDemo', {}, tok));
+  const t1 = d.credentials.find((c) => c.email === 'teacher1@demo.link');
+  const tt = ok(env.call('setPassword', { newPassword: 'teacher-pass-1' }, ok(env.call('login', { email: t1.email, password: t1.temp_pw })).token)).token;
+  const ros = ok(env.call('roster.get', { class_id: 'DEMO-C1' }, tt));
+  const codes = ros.students.map((s) => s.code);
+  // 7열×5행, 4열을 통로로, 학생 29명 배치 + 1명 미지정
+  const blocked = [1, 2, 3, 4, 5].map((r) => r + ':4');
+  const cells = [];
+  for (let r = 1; r <= 5; r++) for (let c = 1; c <= 7; c++) if (c !== 4) cells.push([r, c]);
+  const seats = codes.slice(0, 29).map((code, i) => ({ code, row: cells[i][0], col: cells[i][1] }));
+  const w0 = env.calls.setValue;
+  const r = ok(env.call('seats.save', { class_id: 'DEMO-C1', cols: 7, rows: 5, blocked, seats }, tt));
+  assert.equal(r.placed, 29);
+  assert.ok(env.calls.setValue - w0 < 10, '좌석은 열 단위로 한 번에 저장');
+  const after = ok(env.call('roster.get', { class_id: 'DEMO-C1' }, tt));
+  assert.deepEqual(after.class.layout, { cols: 7, rows: 5, blocked });
+  const s29 = after.students.find((s) => s.code === codes[29]);
+  assert.deepEqual([s29.seat_row, s29.seat_col], [0, 0], '목록에 없는 학생은 미지정');
+  assert.ok(!after.students.some((s) => s.seat_col === 4));
+  // 오류: 통로 칸, 같은 칸, 다른 학급 코드, 범위 밖
+  fail(env.call('seats.save', { class_id: 'DEMO-C1', cols: 7, rows: 5, blocked, seats: [{ code: codes[0], row: 1, col: 4 }] }, tt), 'INVALID');
+  fail(env.call('seats.save', { class_id: 'DEMO-C1', cols: 7, rows: 5, seats: [{ code: codes[0], row: 1, col: 1 }, { code: codes[1], row: 1, col: 1 }] }, tt), 'INVALID');
+  fail(env.call('seats.save', { class_id: 'DEMO-C1', cols: 7, rows: 5, seats: [{ code: 'SNOPE1', row: 1, col: 1 }] }, tt), 'INVALID');
+  fail(env.call('seats.save', { class_id: 'DEMO-C1', cols: 7, rows: 5, seats: [{ code: codes[0], row: 6, col: 1 }] }, tt), 'INVALID');
+  // 학생·담당 아닌 교사는 거부
+  const s1 = d.credentials.find((c) => c.role === 'STUDENT');
+  const ts = ok(env.call('setPassword', { newPassword: 'student-pass-1' }, ok(env.call('login', { email: s1.email, password: s1.temp_pw })).token)).token;
+  fail(env.call('seats.save', { class_id: 'DEMO-C1', seats: [] }, ts), 'FORBIDDEN');
+  ok(env.call('signup', { email: 'other@t.kr', password: 'password1', name: 'O', role: 'TEACHER' }));
+  ok(env.call('approve', { email: 'other@t.kr', role: 'TEACHER' }, tok));
+  const to = ok(env.call('login', { email: 'other@t.kr', password: 'password1' })).token;
+  fail(env.call('seats.save', { class_id: 'DEMO-C1', seats: [] }, to), 'FORBIDDEN');
+  // 학급 설정에서 크기를 줄이면 범위 밖 통로는 정리, 안쪽은 유지
+  const cls = ok(env.call('classes', {}, tok)).find((c) => c.class_id === 'DEMO-C1');
+  ok(env.call('class.save', { class_id: 'DEMO-C1', title: cls.title, subject_id: cls.subject_id, cols: 7, rows: 3 }, tok));
+  const c2 = ok(env.call('classes', {}, tok)).find((c) => c.class_id === 'DEMO-C1');
+  assert.deepEqual(c2.layout.blocked, ['1:4', '2:4', '3:4']);
+});

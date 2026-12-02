@@ -14,7 +14,7 @@
 
 var APP = {
   NAME: '모두의 이음',
-  VERSION: '1.0.0',
+  VERSION: '1.1.0',
   SCHEMA_VERSION: 1,
   TZ: 'Asia/Seoul'
 };
@@ -705,7 +705,7 @@ function classView_(c, subjMap) {
   var s = subjMap[c.subject_id];
   return {
     class_id: c.class_id, year: c.year, grade: c.grade, class_no: c.class_no, subject_id: c.subject_id,
-    subject_name: s ? s.name : '', title: c.title, layout: parseJson_(c.seat_layout_json, { cols: 6, rows: 5 }),
+    subject_name: s ? s.name : '', title: c.title, layout: layoutOf_(c),
     phases: parseJson_(c.phases_json, null), active: c.active !== 'N'
   };
 }
@@ -776,13 +776,18 @@ def_('class.save', { roles: SUPER, lock: true }, function (ctx) {
     year: String(intOr_(p.year, new Date().getFullYear(), 2000, 2100)),
     grade: str_(p.grade, 10, '학년'), class_no: str_(p.class_no, 10, '반'),
     subject_id: subjectId, title: req_(p.title, 60, '학급 이름'),
-    seat_layout_json: JSON.stringify({ cols: intOr_(p.cols, 6, 1, 12), rows: intOr_(p.rows, 5, 1, 12) }),
+    seat_layout_json: '',
     active: p.active === false ? 'N' : 'Y'
   };
   var t = tbl_('Classes');
+  var cols = intOr_(p.cols, 6, 1, 12), rows = intOr_(p.rows, 5, 1, 12);
+  obj.seat_layout_json = JSON.stringify({ cols: cols, rows: rows, blocked: [] });
   if (p.class_id) {
     var row = findRow_(t, function (c) { return c.class_id === p.class_id; });
     if (!row) throw err_('NOT_FOUND', '학급을 찾을 수 없습니다.');
+    var prev = layoutOf_(row);
+    obj.seat_layout_json = JSON.stringify({ cols: cols, rows: rows, blocked: prev.blocked.filter(function (k) {
+      var m = k.split(':'); return Number(m[0]) <= rows && Number(m[1]) <= cols; }) });
     updRow_('Classes', row, obj);
     return classView_(row, subjectsMap_());
   }
@@ -860,38 +865,49 @@ function dateOrBlank_(v) {
 }
 
 /**
- * 명단 붙여넣기 일괄 등록. 한 줄에 한 명: 이메일, 이름, [학급역할], [좌석행], [좌석열]
- * 탭·쉼표 구분. 계정이 없으면 승인된 계정을 만들고 임시 비밀번호를 돌려준다.
+ * 명렬 일괄 등록(CSV 올리기·붙여넣기 공통).
+ * payload.rows: [{email, name, class_role, seat_row, seat_col}] (화면이 CSV를 읽어 보냄) 또는 payload.text(한 줄에 한 명)
+ * class_id가 있으면 그 학급 구성원으로, 없으면 계정만 만든다.
+ * 계정이 없으면 승인된 계정을 만들고 임시 비밀번호를 돌려준다. 이미 구성원이면 좌석·학급역할만 고친다.
  */
+function importRowsFromText_(text) {
+  return text.split('\n').map(function (l) { return l.trim(); }).filter(String).map(function (line, i) {
+    var c = line.split(/\t|,/).map(function (x) { return x.trim(); });
+    return { email: c[0], name: c[1], class_role: c[2], seat_row: c[3], seat_col: c[4], _line: i + 1 };
+  }).filter(function (r, i) { return !(i === 0 && /이메일|email/i.test(r.email)); });
+}
+
 def_('members.import', { roles: SUPER, lock: true }, function (ctx) {
   var p = ctx.payload;
-  var classId = req_(p.class_id, 40, '학급');
-  if (!findRow_(tbl_('Classes'), function (c) { return c.class_id === classId; })) throw err_('NOT_FOUND', '학급을 찾을 수 없습니다.');
-  var text = str_(p.text, 20000, '명단');
-  var lines = text.split('\n').map(function (l) { return l.trim(); }).filter(String);
-  if (lines.length > 200) throw err_('INVALID', '한 번에 200줄까지 등록할 수 있습니다.');
-  var results = [], newAccts = [], seen = {};
-  var accts = {};
-  tbl_('Accounts').rows.forEach(function (a) { accts[a.email.toLowerCase()] = a; });
-  var usedCodes = {};
-  tbl_('Accounts').rows.forEach(function (a) { if (a.student_code) usedCodes[a.student_code] = 1; });
-  var memberRows = [];
+  var classId = str_(p.class_id, 40, '학급');
+  if (classId && !findRow_(tbl_('Classes'), function (c) { return c.class_id === classId; })) throw err_('NOT_FOUND', '학급을 찾을 수 없습니다.');
+  var input;
+  if (Array.isArray(p.rows)) input = p.rows.map(function (r, i) { r = r || {}; return { email: r.email, name: r.name, class_role: r.class_role, seat_row: r.seat_row, seat_col: r.seat_col, _line: r._line || i + 1 }; });
+  else input = importRowsFromText_(str_(p.text, 40000, '명렬'));
+  if (!input.length) throw err_('INVALID', '등록할 줄이 없습니다.');
+  if (input.length > 300) throw err_('INVALID', '한 번에 300명까지 등록할 수 있습니다.');
+  var defaultRole = p.default_role === '교사' ? '협력교사' : '학생';
+  var results = [], newAccts = [], seen = {}, accts = {}, usedCodes = {}, memberRows = [], updated = 0;
+  tbl_('Accounts').rows.forEach(function (a) { accts[a.email.toLowerCase()] = a; if (a.student_code) usedCodes[a.student_code] = 1; });
   var today = todaySeoul_();
-  var existingMem = tbl_('Members').rows.filter(function (m) { return m.class_id === classId && isActiveMember_(m, today); })
-    .map(function (m) { return m.email.toLowerCase(); });
-  lines.forEach(function (line, i) {
-    var cols = line.split(/\t|,/).map(function (c) { return c.trim(); });
-    if (i === 0 && /이메일|email/i.test(cols[0])) return; // 머리글 줄
+  var activeMem = {};
+  if (classId) tbl_('Members').rows.forEach(function (m) { if (m.class_id === classId && isActiveMember_(m, today)) activeMem[m.email.toLowerCase()] = m; });
+  var seatTaken = {};
+  Object.keys(activeMem).forEach(function (e) { var m = activeMem[e]; if (m.member_role === 'STUDENT' && m.seat_row && m.seat_col) seatTaken[m.seat_row + ':' + m.seat_col] = e; });
+  input.forEach(function (r) {
+    var line = r._line;
     try {
-      var email = email_(cols[0]);
-      if (seen[email]) throw err_('INVALID', '명단에 중복된 이메일');
+      var email = email_(r.email);
+      if (seen[email]) throw err_('INVALID', '파일 안에 같은 이메일이 두 번 있습니다');
       seen[email] = 1;
-      var name = str_(cols[1], 30, '이름');
-      var classRole = cols[2] ? oneOf_(cols[2], CLASS_ROLES, '학급 역할') : '학생';
+      var name = str_(r.name, 30, '이름');
+      var classRole = str_(r.class_role, 10) ? oneOf_(str_(r.class_role, 10), CLASS_ROLES, '학급역할') : defaultRole;
       var role = classRole === '학생' ? 'STUDENT' : 'TEACHER';
-      var seatRow = cols[3] ? String(intOr_(cols[3], '', 1, 12)) : '';
-      var seatCol = cols[4] ? String(intOr_(cols[4], '', 1, 12)) : '';
-      var temp = '';
+      var seatRow = str_(r.seat_row, 3) ? String(intOr_(str_(r.seat_row, 3), '', 1, 12)) : '';
+      var seatCol = str_(r.seat_col, 3) ? String(intOr_(str_(r.seat_col, 3), '', 1, 12)) : '';
+      if ((seatRow && !seatCol) || (!seatRow && seatCol)) throw err_('INVALID', '좌석은 행과 열을 함께 적어 주세요');
+      if (role !== 'STUDENT') { seatRow = ''; seatCol = ''; }
+      var temp = '', note;
       var a = accts[email];
       if (!a) {
         if (!name) throw err_('INVALID', '새 계정은 이름이 필요합니다');
@@ -905,23 +921,122 @@ def_('members.import', { roles: SUPER, lock: true }, function (ctx) {
           created_at: nowIso_(), approved_by: ctx.user.email, approved_at: nowIso_(), fail_count: '0', token_ver: '1', source: 'import' };
         newAccts.push(a);
         accts[email] = a;
+        note = '새 계정';
+      } else {
+        if (a.role && a.role !== 'SUPER' && a.role !== role) throw err_('INVALID', '기존 계정 역할(' + (a.role === 'STUDENT' ? '학생' : '교사') + ')과 학급역할이 맞지 않습니다');
+        note = '기존 계정';
       }
-      if (existingMem.indexOf(email) >= 0) {
-        results.push({ line: i + 1, email: email, ok: true, note: '이미 구성원', temp_pw: temp });
-        return;
+      if (classId) {
+        var seatKey = seatRow ? seatRow + ':' + seatCol : '';
+        if (seatKey && seatTaken[seatKey] && seatTaken[seatKey] !== email) throw err_('INVALID', seatRow + '행 ' + seatCol + '열은 이미 다른 학생 자리입니다');
+        var m = activeMem[email];
+        if (m) {
+          var patch = {};
+          if (r.class_role && m.class_role !== classRole) { patch.class_role = classRole; patch.member_role = role; }
+          if (seatKey && (m.seat_row !== seatRow || m.seat_col !== seatCol)) {
+            if (m.seat_row) delete seatTaken[m.seat_row + ':' + m.seat_col];
+            patch.seat_row = seatRow; patch.seat_col = seatCol;
+          }
+          if (Object.keys(patch).length) { updRow_('Members', m, patch); updated++; note = '정보 수정'; } else note = '변경 없음';
+        } else {
+          memberRows.push({ member_id: newId_('M'), class_id: classId, email: email, member_role: role, class_role: classRole,
+            seat_row: seatRow, seat_col: seatCol, start_date: today, end_date: '', created_at: nowIso_() });
+          activeMem[email] = { email: email };
+          if (!temp) note = '기존 계정 · 학급 추가';
+        }
+        if (seatKey) seatTaken[seatKey] = email;
       }
-      memberRows.push({ member_id: newId_('M'), class_id: classId, email: email, member_role: role, class_role: classRole,
-        seat_row: seatRow, seat_col: seatCol, start_date: today, end_date: '', created_at: nowIso_() });
-      existingMem.push(email);
-      results.push({ line: i + 1, email: email, name: a.name, ok: true, note: temp ? '새 계정' : '기존 계정', temp_pw: temp });
+      results.push({ line: line, email: email, name: a.name, class_role: classRole, ok: true, note: note, temp_pw: temp });
     } catch (e) {
-      results.push({ line: i + 1, email: cols[0] || '', ok: false, note: e.userMessage || String(e.message) });
+      results.push({ line: line, email: str_(r.email, 120), ok: false, note: e.userMessage || String(e.message) });
     }
   });
   addRows_('Accounts', newAccts);
   addRows_('Members', memberRows);
-  audit_(ctx.user.email, 'members.import', classId, 'added=' + memberRows.length + ',accounts=' + newAccts.length);
-  return { added: memberRows.length, accounts: newAccts.length, results: results };
+  audit_(ctx.user.email, 'members.import', classId || '(계정만)', 'added=' + memberRows.length + ',updated=' + updated + ',accounts=' + newAccts.length);
+  return { added: memberRows.length, updated: updated, accounts: newAccts.length, failed: results.filter(function (x) { return !x.ok; }).length, results: results };
+});
+
+/** 열 하나를 한 번에 다시 쓴다(좌석 저장처럼 여러 행을 바꿀 때). updates: {시트행번호: 값} */
+function setCol_(name, col, updates) {
+  var t = tbl_(name);
+  var ci = t.idx[col];
+  if (ci === undefined) throw err_('SCHEMA', name + ' 시트에 ' + col + ' 열이 없습니다.');
+  var lr = t.sheet.getLastRow();
+  if (lr < 2) return;
+  var rng = t.sheet.getRange(2, ci + 1, lr - 1, 1);
+  var vals = rng.getValues().map(function (r, i) {
+    var rowNo = i + 2;
+    return [Object.prototype.hasOwnProperty.call(updates, rowNo) ? cell_(updates[rowNo]) : cell_(norm_(r[0]))];
+  });
+  rng.setValues(vals);
+  delete REQ_.t[name];
+}
+
+function layoutOf_(cls) {
+  var l = parseJson_(cls.seat_layout_json, null) || {};
+  var cols = Number(l.cols) || 6, rows = Number(l.rows) || 5;
+  var blocked = Array.isArray(l.blocked) ? l.blocked.filter(function (k) {
+    var m = /^(\d+):(\d+)$/.exec(k); return m && Number(m[1]) <= rows && Number(m[2]) <= cols;
+  }) : [];
+  return { cols: cols, rows: rows, blocked: blocked };
+}
+
+/**
+ * 좌석 배치 저장(담당 교사·슈퍼관리자). 학생은 학생 코드로만 주고받는다.
+ * payload: { class_id, cols, rows, blocked:["행:열"], seats:[{code,row,col}] } — seats에 없는 학생은 좌석 미지정이 된다.
+ */
+def_('seats.save', { roles: ['SUPER', 'TEACHER'], lock: true }, function (ctx) {
+  var p = ctx.payload;
+  var cls = requireClassTeacher_(ctx.user, p.class_id);
+  var cols = intOr_(p.cols, 6, 1, 12), rows = intOr_(p.rows, 5, 1, 12);
+  var blocked = {};
+  (Array.isArray(p.blocked) ? p.blocked : []).slice(0, 144).forEach(function (k) {
+    var m = /^(\d{1,2}):(\d{1,2})$/.exec(String(k));
+    if (!m) throw err_('INVALID', '통로 칸 형식이 올바르지 않습니다.');
+    var r = Number(m[1]), c = Number(m[2]);
+    if (r < 1 || r > rows || c < 1 || c > cols) throw err_('INVALID', '통로 칸이 배치 범위를 벗어났습니다.');
+    blocked[r + ':' + c] = 1;
+  });
+  var codeToEmail = {};
+  tbl_('Accounts').rows.forEach(function (a) { if (a.student_code) codeToEmail[a.student_code] = a.email.toLowerCase(); });
+  var today = todaySeoul_();
+  var students = {};
+  tbl_('Members').rows.forEach(function (m) {
+    if (m.class_id === cls.class_id && m.member_role === 'STUDENT' && isActiveMember_(m, today)) students[m.email.toLowerCase()] = m;
+  });
+  var seats = Array.isArray(p.seats) ? p.seats : [];
+  if (seats.length > 200) throw err_('INVALID', '학생 수가 너무 많습니다.');
+  var used = {}, place = {};
+  seats.forEach(function (s) {
+    s = s || {};
+    var email = codeToEmail[String(s.code || '')];
+    var m = email && students[email];
+    if (!m) throw err_('INVALID', '이 학급 학생이 아닌 코드가 있습니다: ' + String(s.code || '').slice(0, 10));
+    if (place[email]) throw err_('INVALID', '같은 학생이 두 자리에 있습니다: ' + s.code);
+    var r = intOr_(s.row, 0, 0, rows), c = intOr_(s.col, 0, 0, cols);
+    if (!r || !c) return;
+    var key = r + ':' + c;
+    if (blocked[key]) throw err_('INVALID', r + '행 ' + c + '열은 통로로 지정된 칸입니다.');
+    if (used[key]) throw err_('INVALID', r + '행 ' + c + '열에 두 학생이 있습니다.');
+    used[key] = 1;
+    place[email] = { r: r, c: c };
+  });
+  var rowUpd = {}, colUpd = {}, placed = 0;
+  Object.keys(students).forEach(function (email) {
+    var m = students[email], pl = place[email];
+    rowUpd[m._r] = pl ? String(pl.r) : '';
+    colUpd[m._r] = pl ? String(pl.c) : '';
+    if (pl) placed++;
+  });
+  if (Object.keys(rowUpd).length) {
+    setCol_('Members', 'seat_row', rowUpd);
+    setCol_('Members', 'seat_col', colUpd);
+  }
+  var clsRow = findRow_(tbl_('Classes'), function (c) { return c.class_id === cls.class_id; });
+  updRow_('Classes', clsRow, { seat_layout_json: JSON.stringify({ cols: cols, rows: rows, blocked: Object.keys(blocked) }) });
+  audit_(ctx.user.email, 'seats.save', cls.class_id, 'placed=' + placed + '/' + Object.keys(students).length);
+  return { placed: placed, total: Object.keys(students).length, layout: { cols: cols, rows: rows, blocked: Object.keys(blocked) } };
 });
 
 /** 교사: 담당 학급 명단. 이름은 reveal 요청 때만 보낸다. */

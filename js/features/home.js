@@ -93,15 +93,18 @@ function renderRoster(box, d) {
   const c = d.class;
   const cols = (c.layout && c.layout.cols) || 6, rows = (c.layout && c.layout.rows) || 5;
   const seatMap = {};
+  const blocked = new Set((c.layout && c.layout.blocked) || []);
   const unseated = [];
   d.students.forEach((s) => {
-    if (s.seat_row >= 1 && s.seat_row <= rows && s.seat_col >= 1 && s.seat_col <= cols && !seatMap[s.seat_row + ':' + s.seat_col]) seatMap[s.seat_row + ':' + s.seat_col] = s;
+    const k = s.seat_row + ':' + s.seat_col;
+    if (s.seat_row >= 1 && s.seat_row <= rows && s.seat_col >= 1 && s.seat_col <= cols && !seatMap[k] && !blocked.has(k)) seatMap[k] = s;
     else unseated.push(s);
   });
   const grid = h('div', { class: 'seat-grid', style: { gridTemplateColumns: `repeat(${cols}, minmax(56px, 1fr))` }, role: 'list', 'aria-label': '좌석 배치' });
   for (let r = 1; r <= rows; r++) {
     for (let col = 1; col <= cols; col++) {
       const s = seatMap[r + ':' + col];
+      if (blocked.has(r + ':' + col)) { grid.appendChild(h('div', { class: 'seat aisle', role: 'listitem', 'aria-label': r + '행 ' + col + '열 통로' })); continue; }
       grid.appendChild(s
         ? h('div', { class: 'seat', role: 'listitem', title: r + '행 ' + col + '열' }, nameEl(d.revealed ? s.name : '', s.code), h('small', { class: 'seat-code', text: d.revealed ? s.code : '' }))
         : h('div', { class: 'seat vacant', role: 'listitem', 'aria-label': r + '행 ' + col + '열 빈자리' }));
@@ -110,7 +113,9 @@ function renderRoster(box, d) {
   mount(box,
     h('div', { class: 'page-head' },
       h('div', null, h('p', { class: 'eyebrow', text: c.subject_name || '' }), h('h1', { class: 'page-title', text: c.title })),
-      h('a', { class: 'btn', href: '#/cockpit' }, icon('cockpit', 18), '수업 시작(2차)')),
+      h('div', { class: 'row-actions' },
+        h('a', { class: 'btn', href: '#/class/' + encodeURIComponent(c.class_id) + '/seats' }, icon('grid', 18), '좌석 편집'),
+        h('a', { class: 'btn', href: '#/cockpit' }, icon('cockpit', 18), '수업 시작(2차)'))),
     h('div', { class: 'card' },
       h('div', { class: 'card-head' },
         h('h2', { class: 'card-title', text: '좌석 · 학생 ' + d.students.length + '명' }),
