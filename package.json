@@ -1,0 +1,9 @@
+{
+  "name": "modu-link-lms",
+  "private": true,
+  "description": "모두의 이음(LINK) LMS — GitHub Pages + Apps Script + Google Sheets",
+  "scripts": {
+    "test": "node --test tests/server.test.js tests/e2e.test.js",
+    "test:server": "node --test tests/server.test.js"
+  }
+}

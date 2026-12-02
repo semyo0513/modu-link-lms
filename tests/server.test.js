@@ -1,0 +1,314 @@
+// node --test tests/  — Code.gs를 가짜 시트에서 실행해 1차 인수 기준을 시험한다.
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const { createEnv } = require('./gas-fake');
+
+function boot(opts) {
+  const env = createEnv(opts);
+  env.ctx.setup();
+  const owner = env.sheetRows('Accounts').find((r) => r.role === 'SUPER');
+  return { env, owner };
+}
+function ok(res) { assert.equal(res.ok, true, JSON.stringify(res.error)); return res.data; }
+function fail(res, code) { assert.equal(res.ok, false, 'expected failure'); if (code) assert.equal(res.error.code, code, res.error.message); return res.error; }
+
+/** 슈퍼관리자 로그인 후 비밀번호 설정까지 */
+function superToken(env, owner) {
+  const r = ok(env.call('login', { email: owner.email, password: owner.temp_pw }));
+  assert.equal(r.mustChange, true);
+  const s = ok(env.call('setPassword', { newPassword: 'SuperPass#2026' }, r.token));
+  return s.token;
+}
+
+test('A3: 빈 시트에서 setup → 14개 시트·열 생성, 다시 실행해도 데이터 유지', () => {
+  const { env, owner } = boot();
+  const names = env.ss.getSheets().map((s) => s.getName());
+  const want = ['Config', 'Accounts', 'Subjects', 'Classes', 'Members', 'Items', 'Activities', 'Attempts', 'Sessions', 'Observations', 'Comments', 'StageLog', 'Notices', 'AuditLog'];
+  assert.deepEqual(names.sort(), want.slice().sort());
+  assert.ok(!names.includes('Sheet1'), '빈 기본 시트는 정리');
+  const head = env.ss.getSheetByName('Accounts').getRange(1, 1, 1, 30).getValues()[0].filter(String);
+  for (const c of ['email', 'name', 'role', 'status', 'student_code', 'pw_salt', 'pw_hash', 'temp_pw', 'temp_expires']) assert.ok(head.includes(c), c);
+  assert.equal(owner.email, 'owner@gmail.com');
+  assert.ok(owner.temp_pw, '슈퍼관리자 임시 비밀번호');
+  assert.equal(env.sheetRows('Subjects').length, 5);
+
+  // 데이터를 넣고, 열 하나를 지운 뒤 다시 setup
+  const tok = superToken(env, owner);
+  ok(env.call('class.save', { title: '1-1 수학', subject_id: env.sheetRows('Subjects')[0].subject_id }, tok));
+  const before = env.sheetRows('Accounts').length;
+  env.cache.clear();
+  env.ctx.setup();
+  assert.equal(env.sheetRows('Accounts').length, before);
+  assert.equal(env.sheetRows('Classes').length, 1);
+  assert.equal(env.sheetRows('Subjects').length, 5, '기본 과목은 중복 생성하지 않음');
+  assert.equal(env.sheetRows('Config').filter((r) => r.key === 'schema_version').length, 1);
+  // 기존 비밀번호는 그대로
+  ok(env.call('login', { email: owner.email, password: 'SuperPass#2026' }));
+});
+
+test('A3: 없는 열이 생기면 추가만 한다(기존 열 순서 유지)', () => {
+  const { env } = boot();
+  const sh = env.ss.getSheetByName('Notices');
+  // 마지막 열 'active'를 지워 본다
+  const lc = sh.getLastColumn();
+  sh.getRange(1, lc).setValue('');
+  env.appendRaw('Notices', { notice_id: 'N1', title: '공지' });
+  env.cache.clear();
+  env.ctx.setup();
+  const head = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0];
+  assert.equal(head[0], 'notice_id');
+  assert.ok(head.includes('active'));
+  assert.equal(env.sheetRows('Notices')[0].title, '공지');
+});
+
+test('A1: 가입 → 승인 전 로그인 거부 → 승인 후 로그인', () => {
+  const { env, owner } = boot();
+  const tok = superToken(env, owner);
+  ok(env.call('signup', { email: 'Kim.T@School.kr', password: 'teacherpw1', name: '김교사', role: 'TEACHER' }));
+  fail(env.call('signup', { email: 'kim.t@school.kr', password: 'teacherpw1', name: '김교사', role: 'TEACHER' }), 'EXISTS');
+  fail(env.call('signup', { email: 'x@y.kr', password: 'short', name: 'x', role: 'TEACHER' }), 'INVALID');
+  fail(env.call('signup', { email: 'x@y.kr', password: 'longenough', name: 'x', role: 'SUPER' }), 'INVALID');
+  fail(env.call('login', { email: 'kim.t@school.kr', password: 'teacherpw1' }), 'PENDING');
+  fail(env.call('login', { email: 'kim.t@school.kr', password: 'wrongwrong' }), 'LOGIN_FAILED');
+  const pend = ok(env.call('pending.list', {}, tok));
+  assert.equal(pend.length, 1);
+  assert.equal(pend[0].email, 'kim.t@school.kr');
+  ok(env.call('approve', { email: 'kim.t@school.kr', role: 'TEACHER' }, tok));
+  const r = ok(env.call('login', { email: 'KIM.T@school.kr', password: 'teacherpw1' }));
+  assert.equal(r.mustChange, false);
+  assert.equal(r.user.role, 'TEACHER');
+  const me = ok(env.call('me', {}, r.token));
+  assert.equal(me.email, 'kim.t@school.kr');
+  // 거절된 계정
+  ok(env.call('signup', { email: 'bad@x.kr', password: 'password1', name: '거절', role: 'STUDENT' }));
+  ok(env.call('reject', { email: 'bad@x.kr' }, tok));
+  fail(env.call('login', { email: 'bad@x.kr', password: 'password1' }), 'DISABLED');
+  // 비밀번호는 평문으로 저장되지 않음
+  const row = env.sheetRows('Accounts').find((a) => a.email === 'kim.t@school.kr');
+  assert.ok(!JSON.stringify(row).includes('teacherpw1'));
+  assert.match(row.pw_hash, /^\d+\$/);
+});
+
+test('A2: 시트에 직접 등록한 계정 → 임시 비밀번호 로그인 → 새 비밀번호 → 임시 칸 삭제', () => {
+  const { env } = boot();
+  env.appendRaw('Accounts', { email: 'lee@school.kr', name: '이학생', role: 'STUDENT', temp_pw: '1234' });
+  env.cache.clear();
+  const r = ok(env.call('login', { email: 'lee@school.kr', password: '1234' }));
+  assert.equal(r.mustChange, true);
+  // 비밀번호 설정 전에는 다른 기능 사용 불가
+  fail(env.call('home', {}, r.token), 'MUST_CHANGE_PW');
+  fail(env.call('setPassword', { newPassword: '1234' }, r.token), 'INVALID');
+  const s = ok(env.call('setPassword', { newPassword: 'newpassword9' }, r.token));
+  const row = env.sheetRows('Accounts').find((a) => a.email === 'lee@school.kr');
+  assert.equal(row.temp_pw, '');
+  assert.equal(row.status, 'APPROVED');
+  assert.match(row.student_code, /^S[A-Z2-9]{5}$/);
+  ok(env.call('home', {}, s.token));
+  fail(env.call('login', { email: 'lee@school.kr', password: '1234' }), 'LOGIN_FAILED');
+  ok(env.call('login', { email: 'lee@school.kr', password: 'newpassword9' }));
+  // 비밀번호를 바꾸면 이전 토큰은 무효
+  fail(env.call('home', {}, r.token), 'AUTH');
+});
+
+test('임시 비밀번호 재발급·만료, 로그인 5회 실패 잠금', () => {
+  const { env, owner } = boot();
+  const tok = superToken(env, owner);
+  ok(env.call('signup', { email: 's1@demo.kr', password: 'password1', name: '학생1', role: 'STUDENT' }));
+  ok(env.call('approve', { email: 's1@demo.kr', role: 'STUDENT' }, tok));
+  const t1 = ok(env.call('login', { email: 's1@demo.kr', password: 'password1' })).token;
+  const tmp = ok(env.call('resetTemp', { email: 's1@demo.kr' }, tok));
+  fail(env.call('home', {}, t1), 'AUTH');            // 재발급 즉시 이전 토큰 무효
+  assert.equal(ok(env.call('login', { email: 's1@demo.kr', password: tmp.temp_pw })).mustChange, true);
+  env.offset += 73 * 3600 * 1000;                     // 72시간 지나면 만료
+  fail(env.call('login', { email: 's1@demo.kr', password: tmp.temp_pw }), 'LOGIN_FAILED');
+  env.offset = 0;
+  // 위의 만료 시도가 실패 1회 → 4회 더 틀리면 5회째에 잠김
+  for (let i = 0; i < 4; i++) fail(env.call('login', { email: 's1@demo.kr', password: 'wrong-' + i }), 'LOGIN_FAILED');
+  fail(env.call('login', { email: 's1@demo.kr', password: 'password1' }), 'LOCKED');
+  env.offset += 11 * 60 * 1000;
+  ok(env.call('login', { email: 's1@demo.kr', password: 'password1' }));
+});
+
+test('토큰 위조·만료·비활성화 반영', () => {
+  const { env, owner } = boot();
+  const tok = superToken(env, owner);
+  const [body, sig] = tok.split('.');
+  const forged = Buffer.from(JSON.stringify({ e: owner.email, v: '2', s: 'full', iat: Date.now(), exp: Date.now() + 1e9 })).toString('base64url');
+  fail(env.call('users', {}, forged + '.' + sig), 'AUTH');
+  fail(env.call('users', {}, body + '.x' + sig.slice(2)), 'AUTH');
+  fail(env.call('users', {}, undefined), 'AUTH');
+  ok(env.call('signup', { email: 't@x.kr', password: 'password1', name: 'T', role: 'TEACHER' }));
+  ok(env.call('approve', { email: 't@x.kr', role: 'TEACHER' }, tok));
+  const tt = ok(env.call('login', { email: 't@x.kr', password: 'password1' })).token;
+  ok(env.call('home', {}, tt));
+  ok(env.call('user.update', { email: 't@x.kr', status: 'DISABLED' }, tok));
+  fail(env.call('home', {}, tt), 'AUTH');
+  // 시트에서 직접 비활성화하면 캐시(30초) 뒤 반영
+  ok(env.call('user.update', { email: 't@x.kr', status: 'APPROVED' }, tok));
+  const tt2 = ok(env.call('login', { email: 't@x.kr', password: 'password1' })).token;
+  ok(env.call('home', {}, tt2));
+  env.setCell('Accounts', (r) => r.email === 't@x.kr', 'status', 'DISABLED');
+  env.offset += 31 * 1000;
+  fail(env.call('home', {}, tt2), 'AUTH');
+  env.offset += 9 * 3600 * 1000;
+  fail(env.call('home', {}, tok), 'AUTH');              // 8시간 만료
+  // 본인 강등 방지
+});
+
+test('A4: 역할·담당 학급 권한 검사', () => {
+  const { env, owner } = boot();
+  const tok = superToken(env, owner);
+  const subj = env.sheetRows('Subjects')[0].subject_id;
+  const c1 = ok(env.call('class.save', { title: '1-1', subject_id: subj }, tok)).class_id;
+  const c2 = ok(env.call('class.save', { title: '1-2', subject_id: subj }, tok)).class_id;
+  const imp = ok(env.call('members.import', { class_id: c1, text: 'email,name,role\nt1@s.kr, 박교사, 담당교사\nst1@s.kr\t학생하나\t학생\t1\t1\nst2@s.kr, 학생둘, 학생, 1, 2' }, tok));
+  assert.equal(imp.added, 3);
+  const temp = Object.fromEntries(imp.results.map((r) => [r.email, r.temp_pw]));
+  function loginNew(email) {
+    const r = ok(env.call('login', { email, password: temp[email] }));
+    return ok(env.call('setPassword', { newPassword: 'password-' + email }, r.token)).token;
+  }
+  const tT = loginNew('t1@s.kr');
+  const tS = loginNew('st1@s.kr');
+  // 학생이 교사·관리 action 호출 → 거부
+  for (const a of ['users', 'pending.list', 'approve', 'classes', 'diag', 'seedDemo', 'backup']) fail(env.call(a, { email: 'x@x.kr', role: 'TEACHER' }, tS), 'FORBIDDEN');
+  fail(env.call('roster.get', { class_id: c1 }, tS), 'FORBIDDEN');
+  // 교사가 관리 action 호출 → 거부
+  for (const a of ['users', 'approve', 'resetTemp', 'members.import', 'class.save']) fail(env.call(a, { email: 'st1@s.kr' }, tT), 'FORBIDDEN');
+  // 담당 학급은 허용, 담당 아닌 학급은 거부
+  const ros = ok(env.call('roster.get', { class_id: c1 }, tT));
+  assert.equal(ros.students.length, 2);
+  assert.ok(ros.students.every((s) => !('name' in s)), '기본은 이름 없이 코드만');
+  fail(env.call('roster.get', { class_id: c2 }, tT), 'FORBIDDEN');
+  const rev = ok(env.call('roster.get', { class_id: c1, reveal: true }, tT));
+  assert.deepEqual(rev.students.map((s) => s.name), ['학생하나', '학생둘']);
+  assert.ok(env.sheetRows('AuditLog').some((l) => l.action === 'roster.reveal'));
+  // 클라이언트가 역할을 보내도 무시
+  fail(env.call('users', { role: 'SUPER' }, tT), 'FORBIDDEN');
+  // 학생 홈에는 타인 정보 없음
+  const sh = ok(env.call('home', {}, tS));
+  const txt = JSON.stringify(sh);
+  assert.ok(!txt.includes('st2@s.kr') && !txt.includes('학생둘') && !txt.includes('박교사'));
+  assert.equal(sh.classes.length, 1);
+  // 인계: 종료일이 지나면 담당 해제
+  const mem = ok(env.call('members.list', { class_id: c1 }, tok)).find((m) => m.email === 't1@s.kr');
+  ok(env.call('member.save', { member_id: mem.member_id, end_date: '2020-01-01' }, tok));
+  fail(env.call('roster.get', { class_id: c1 }, tT), 'FORBIDDEN');
+});
+
+test('A9: 1/2, -3, =1+1, <img> 가 그대로 저장·반환', () => {
+  const { env, owner } = boot();
+  const tok = superToken(env, owner);
+  const vals = ['1/2', '-3', '=1+1', '<img src=x onerror=alert(1)>', '@me', "'quoted", '2026-03-02'];
+  for (const v of vals) {
+    ok(env.call('signup', { email: 'v' + vals.indexOf(v) + '@x.kr', password: 'password1', name: v, role: 'STUDENT' }));
+  }
+  const users = ok(env.call('users', {}, tok));
+  for (const v of vals) assert.ok(users.some((u) => u.name === v), '이름 ' + v + ' 왕복 실패: ' + users.map((u) => u.name).join(' | '));
+  // 시트 원본에도 수식이 아닌 글자로 저장됨
+  const raw = env.ss.getSheetByName('Accounts').data.flat();
+  assert.ok(!raw.some((c) => c && typeof c === 'object' && c.formula), '수식으로 저장된 칸이 없어야 함');
+  // 연결 점검의 왕복 시험도 통과
+  const d = ok(env.call('diag', {}, tok));
+  const rt = d.checks.find((c) => c.name === '입력 그대로 저장');
+  assert.equal(rt.ok, true, rt.detail);
+  assert.ok(d.checks.every((c) => c.ok), JSON.stringify(d.checks));
+  assert.ok(!env.sheetRows('Config').some((r) => String(r.key).startsWith('__diag')), '점검 임시 행 정리');
+});
+
+test('A8(1차 범위): 응답에 비밀번호·해시·임시 비밀번호가 실리지 않음', () => {
+  const { env, owner } = boot();
+  const tok = superToken(env, owner);
+  for (const a of ['users', 'pending.list', 'home', 'me']) {
+    const s = JSON.stringify(ok(env.call(a, {}, tok)));
+    assert.ok(!/pw_hash|pw_salt|"temp_pw"/.test(s), a);
+  }
+});
+
+test('예시 데이터 만들기·로그인·지우기', () => {
+  const { env, owner } = boot();
+  const tok = superToken(env, owner);
+  ok(env.call('signup', { email: 'real@s.kr', password: 'password1', name: '실사용자', role: 'TEACHER' }));
+  const d = ok(env.call('seedDemo', {}, tok));
+  assert.equal(d.students, 30);
+  assert.equal(d.credentials.length, 3);
+  fail(env.call('seedDemo', {}, tok), 'EXISTS');
+  const t1 = d.credentials.find((c) => c.email === 'teacher1@demo.link');
+  const r = ok(env.call('login', { email: t1.email, password: t1.temp_pw }));
+  const tt = ok(env.call('setPassword', { newPassword: 'demo-teacher-1' }, r.token)).token;
+  const ros = ok(env.call('roster.get', { class_id: 'DEMO-C1' }, tt));
+  assert.equal(ros.students.length, 30);
+  assert.equal(new Set(ros.students.map((s) => s.code)).size, 30, '학생 코드 고유');
+  assert.deepEqual([ros.students[29].seat_row, ros.students[29].seat_col], [5, 6]);
+  const s1 = d.credentials.find((c) => c.role === 'STUDENT');
+  assert.equal(ok(env.call('login', { email: s1.email, password: s1.temp_pw })).mustChange, true);
+  const cl = ok(env.call('clearDemo', {}, tok));
+  assert.ok(cl.removed >= 64);
+  const emails = env.sheetRows('Accounts').map((a) => a.email);
+  assert.ok(emails.includes('real@s.kr') && emails.includes(owner.email));
+  assert.ok(!emails.some((e) => e.endsWith('@demo.link')));
+  assert.equal(env.sheetRows('Classes').length, 0);
+  fail(env.call('home', {}, tt), 'AUTH');
+});
+
+test('가입 신청 시간당 한도', () => {
+  const { env } = boot();
+  env.setCell('Config', (r) => r.key === 'signup_per_hour', 'value', '3');
+  env.cache.clear();
+  for (let i = 0; i < 3; i++) ok(env.call('signup', { email: `r${i}@x.kr`, password: 'password1', name: 'r', role: 'STUDENT' }));
+  fail(env.call('signup', { email: 'r9@x.kr', password: 'password1', name: 'r', role: 'STUDENT' }), 'RATE_LIMIT');
+  env.offset += 61 * 60 * 1000;
+  ok(env.call('signup', { email: 'r9@x.kr', password: 'password1', name: 'r', role: 'STUDENT' }));
+});
+
+test('캐시가 비어도 시트에서 복구(토큰 키는 Properties에서)', () => {
+  const { env, owner } = boot();
+  const tok = superToken(env, owner);
+  env.cache.clear();
+  const p0 = env.calls.props;
+  ok(env.call('users', {}, tok));
+  ok(env.call('users', {}, tok));
+  assert.equal(env.calls.props - p0, 1, 'Properties는 캐시가 비었을 때 한 번만 읽음');
+  env.cacheDisabled = true;
+  ok(env.call('users', {}, tok));
+});
+
+test('본인 슈퍼관리자 강등·비활성 방지, 잘못된 입력', () => {
+  const { env, owner } = boot();
+  const tok = superToken(env, owner);
+  fail(env.call('user.update', { email: owner.email, role: 'TEACHER' }, tok), 'INVALID');
+  fail(env.call('user.update', { email: owner.email, status: 'DISABLED' }, tok), 'INVALID');
+  fail(env.call('nope', {}, tok), 'UNKNOWN_ACTION');
+  const bad = env.ctx.doPost({ postData: { contents: '{not json' } });
+  assert.equal(JSON.parse(bad.getContent()).error.code, 'BAD_REQUEST');
+  const ping = JSON.parse(env.ctx.doGet({}).getContent());
+  assert.equal(ping.data.ping, true);
+  fail(env.call('class.save', { title: 'x'.repeat(61), subject_id: env.sheetRows('Subjects')[0].subject_id }, tok), 'INVALID');
+  fail(env.call('members.import', { class_id: 'C-NONE', text: 'a@b.kr,이름' }, tok), 'NOT_FOUND');
+});
+
+test('setup: 이메일을 읽지 못하면 계정을 만들지 않고 안내', () => {
+  const env = createEnv({ ownerEmail: '' });
+  env.ctx.setup();
+  assert.equal(env.sheetRows('Accounts').length, 0);
+  assert.ok(env.logs.some((l) => l.includes('Accounts 시트')));
+});
+
+test('A10: 코드와 화면에 금지 용어 0건', () => {
+  const root = path.join(__dirname, '..');
+  const banned = '기간' + '제';
+  const files = [];
+  (function walk(d) {
+    for (const f of fs.readdirSync(d)) {
+      const p = path.join(d, f);
+      if (['node_modules', '.git', 'docs', 'vendor'].includes(f)) continue;
+      if (fs.statSync(p).isDirectory()) walk(p);
+      else if (/\.(js|gs|html|css|json|md)$/.test(f)) files.push(p);
+    }
+  })(root);
+  const hits = files.filter((f) => fs.readFileSync(f, 'utf8').includes(banned));
+  assert.deepEqual(hits, []);
+});

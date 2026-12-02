@@ -1,0 +1,127 @@
+// 홈 · 학급 명단(좌석)
+import { store } from '../store.js';
+import { call } from '../api.js';
+import { h, icon, mount, loading, empty, errorBox, badge, nameEl, roleKo } from '../ui.js';
+
+function greeting(u) {
+  const hr = Number(new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Seoul', hour: 'numeric', hourCycle: 'h23' }).format(new Date()));
+  const part = hr < 12 ? '좋은 아침입니다' : hr < 18 ? '안녕하세요' : '수고 많으셨습니다';
+  return part;
+}
+
+function todayKo() {
+  return new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', month: 'long', day: 'numeric', weekday: 'long' }).format(new Date());
+}
+
+export function homeView(ctx) {
+  const box = h('div');
+  const u = store.state.user;
+  ctx.shell('/home', h('section', { class: 'page' },
+    h('div', { class: 'page-head' },
+      h('div', null,
+        h('p', { class: 'eyebrow', text: todayKo() }),
+        h('h1', { class: 'page-title' }, greeting(u),
+          u.role === 'STUDENT' ? ', ' + (u.name || '') + '님' : (store.state.protect ? ', 선생님' : [', ', h('span', { class: 'sensitive', text: u.name || '' }), ' 선생님']))),
+      h('span', { class: 'role-pill', text: roleKo(u.role) })),
+    box));
+  const load = async () => {
+    mount(box, loading());
+    try {
+      const d = await call('home', {}, { retries: 2 });
+      render(box, d);
+    } catch (e) {
+      mount(box, errorBox(e, load));
+    }
+  };
+  load();
+}
+
+function render(box, d) {
+  const u = d.user;
+  const blocks = [];
+  if (u.role === 'SUPER' && d.pending_count > 0) {
+    blocks.push(h('a', { class: 'callout', href: '#/admin/pending' },
+      h('strong', { text: '승인 대기 ' + d.pending_count + '건' }), h('span', { class: 'muted', text: '가입 신청을 확인해 주세요 →' })));
+  }
+  if (u.role === 'STUDENT') {
+    blocks.push(h('div', { class: 'grid two' },
+      h('div', { class: 'card' }, h('h2', { class: 'card-title', text: '해야 할 활동' }), empty('지금은 할 활동이 없습니다', '선생님이 활동을 열면 여기에 나타납니다.')),
+      h('div', { class: 'card' }, h('h2', { class: 'card-title', text: '공지' }), empty('새 공지가 없습니다'))));
+    blocks.push(h('div', { class: 'card' },
+      h('h2', { class: 'card-title', text: '내 수업' }),
+      d.classes.length
+        ? h('ul', { class: 'list' }, d.classes.map((c) => h('li', { class: 'list-row' }, h('span', { class: 'list-main', text: c.title }), badge(c.subject_name || '과목'))))
+        : empty('등록된 수업이 없습니다', '선생님이 학급에 등록하면 나타납니다.')));
+    mount(box, blocks);
+    return;
+  }
+  blocks.push(h('h2', { class: 'section-title', text: u.role === 'SUPER' ? '전체 학급' : '담당 학급' }));
+  if (!d.classes.length) {
+    blocks.push(empty(u.role === 'SUPER' ? '아직 학급이 없습니다' : '담당 학급이 없습니다',
+      u.role === 'SUPER' ? '관리 → 학급에서 만들거나, 예시 데이터를 만들어 보세요.' : '슈퍼관리자가 학급 구성원으로 등록하면 나타납니다.',
+      u.role === 'SUPER' ? h('a', { class: 'btn primary', href: '#/admin/classes' }, '학급 관리로') : null));
+  } else {
+    blocks.push(h('div', { class: 'grid cards' }, d.classes.map((c) =>
+      h('a', { class: 'card class-card', href: '#/class/' + encodeURIComponent(c.class_id) },
+        h('div', { class: 'class-card-top' }, badge(c.subject_name || '과목', 'subject'), badge(c.class_role, c.class_role === '담당교사' ? 'lead' : '')),
+        h('h3', { text: c.title }),
+        h('p', { class: 'muted', text: '학생 ' + (c.student_count || 0) + '명 · ' + (c.layout ? c.layout.cols + '열×' + c.layout.rows + '행' : '') })))));
+  }
+  blocks.push(h('div', { class: 'grid two' },
+    h('div', { class: 'card' }, h('h2', { class: 'card-title', text: '다음 차시 약속' }), empty('아직 약속이 없습니다', '수업 콕핏(2차)에서 댓글을 ‘다음 차시 약속’으로 지정하면 여기에 모입니다.')),
+    h('div', { class: 'card' }, h('h2', { class: 'card-title', text: '새 댓글' }), empty('새 댓글이 없습니다'))));
+  mount(box, blocks);
+}
+
+export function classView(ctx, classId) {
+  const box = h('div', null, loading());
+  ctx.shell('/home', h('section', { class: 'page' },
+    h('a', { href: '#/home', class: 'back' }, icon('back', 18), '홈'),
+    box));
+  const load = async () => {
+    mount(box, loading());
+    try {
+      const reveal = !store.state.protect;
+      const d = await call('roster.get', { class_id: classId, reveal }, { retries: 2 });
+      renderRoster(box, d);
+    } catch (e) { mount(box, errorBox(e, load)); }
+  };
+  load();
+}
+
+function renderRoster(box, d) {
+  const c = d.class;
+  const cols = (c.layout && c.layout.cols) || 6, rows = (c.layout && c.layout.rows) || 5;
+  const seatMap = {};
+  const unseated = [];
+  d.students.forEach((s) => {
+    if (s.seat_row >= 1 && s.seat_row <= rows && s.seat_col >= 1 && s.seat_col <= cols && !seatMap[s.seat_row + ':' + s.seat_col]) seatMap[s.seat_row + ':' + s.seat_col] = s;
+    else unseated.push(s);
+  });
+  const grid = h('div', { class: 'seat-grid', style: { gridTemplateColumns: `repeat(${cols}, minmax(56px, 1fr))` }, role: 'list', 'aria-label': '좌석 배치' });
+  for (let r = 1; r <= rows; r++) {
+    for (let col = 1; col <= cols; col++) {
+      const s = seatMap[r + ':' + col];
+      grid.appendChild(s
+        ? h('div', { class: 'seat', role: 'listitem', title: r + '행 ' + col + '열' }, nameEl(d.revealed ? s.name : '', s.code), h('small', { class: 'seat-code', text: d.revealed ? s.code : '' }))
+        : h('div', { class: 'seat vacant', role: 'listitem', 'aria-label': r + '행 ' + col + '열 빈자리' }));
+    }
+  }
+  mount(box,
+    h('div', { class: 'page-head' },
+      h('div', null, h('p', { class: 'eyebrow', text: c.subject_name || '' }), h('h1', { class: 'page-title', text: c.title })),
+      h('a', { class: 'btn', href: '#/cockpit' }, icon('cockpit', 18), '수업 시작(2차)')),
+    h('div', { class: 'card' },
+      h('div', { class: 'card-head' },
+        h('h2', { class: 'card-title', text: '좌석 · 학생 ' + d.students.length + '명' }),
+        h('span', { class: 'muted small', text: d.revealed ? '실명 보기 중 — 열람 기록이 남습니다' : '코드명 보호 중' })),
+      h('div', { class: 'board-label', text: '칠판' }),
+      h('div', { class: 'seat-scroll' }, grid),
+      unseated.length ? h('div', { class: 'unseated' }, h('h3', { class: 'small', text: '좌석 미지정' }),
+        h('div', { class: 'chips' }, unseated.map((s) => h('span', { class: 'chip' }, nameEl(d.revealed ? s.name : '', s.code))))) : null),
+    h('div', { class: 'card' },
+      h('h2', { class: 'card-title', text: '수업 교사' }),
+      d.teachers.length
+        ? h('ul', { class: 'list' }, d.teachers.map((t) => h('li', { class: 'list-row' }, h('span', { class: 'list-main sensitive', text: (store.state.protect ? t.class_role : t.name) + (t.me ? ' (나)' : '') }), badge(t.class_role, t.class_role === '담당교사' ? 'lead' : ''))))
+        : empty('등록된 교사가 없습니다')));
+}
