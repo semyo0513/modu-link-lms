@@ -872,3 +872,72 @@ test('활동: 학생(휴대폰) 홈 해야 할 활동 → 풀이(재도전·정�
     srv.close();
   }
 });
+
+test('분석: 교사(PC) 학급 요약·히트맵·막대·살펴볼 학생 → 학생 흐름 · 기간 바꾸기 · 휴대폰 가로 넘침 없음', { timeout: 180000 }, async () => {
+  const env = createEnv();
+  env.ctx.setup();
+  const owner = env.sheetRows('Accounts')[0];
+  const tok0 = env.call('login', { email: owner.email, password: owner.temp_pw }).data.token;
+  const tok = env.call('setPassword', { newPassword: 'SuperPass#2026' }, tok0).data.token;
+  env.call('seedDemo', { test_password: 'demo-1234' }, tok);
+  const srv = await serve();
+  const base = `http://127.0.0.1:${srv.address().port}/`;
+  const browser = await chromium.launch();
+  const stats = { requests: 0, dialogs: 0, errors: [] };
+  try {
+    const tp = await (await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: 'ko-KR', timezoneId: 'Asia/Seoul' })).newPage();
+    await wire(tp, env, stats);
+    await tp.goto(base);
+    await tp.getByLabel('이메일').fill('teacher1@demo.link');
+    await tp.getByLabel('비밀번호').fill('demo-1234');
+    await tp.getByRole('button', { name: '로그인' }).click();
+    await tp.getByRole('heading', { name: '담당 학급' }).waitFor();
+    await tp.getByRole('link', { name: '분석', exact: true }).first().click();
+    await tp.getByRole('heading', { name: '수업 분석' }).waitFor();
+    await tp.getByRole('heading', { name: '구간 히트맵 · 수업 × 구간' }).waitFor();
+    assert.equal(await tp.locator('.ins-heat thead th').count(), 6, '수업 + 4구간 + 관찰 학생');
+    const rows4 = await tp.locator('.ins-heat tbody tr').count();
+    assert.ok(rows4 >= 5);
+    assert.equal(await tp.getByTestId('phase-signals').locator('.ins-stack-row').count(), 4);
+    assert.ok(await tp.getByTestId('units').locator('.ins-bar-row').count() >= 5);
+    assert.ok(await tp.locator('.ins-col').count() === rows4);
+    const watch = tp.getByTestId('watch');
+    assert.ok(await watch.locator('.ins-watch').count() >= 3);
+    let body = await tp.locator('body').innerText();
+    assert.ok(!body.includes('예시학생'), '보호 모드에서 실명 없음');
+    await shot(tp, '50-insights-pc');
+    // 기간: 전체 → 수업이 늘어남
+    await tp.getByRole('button', { name: '전체' }).click();
+    await tp.waitForFunction((n) => document.querySelectorAll('.ins-heat tbody tr').length > n, rows4);
+    // 영어 학급은 teacher1 담당이 아니라 목록에 없음
+    assert.deepEqual(await tp.locator('.ins-filters select option').allInnerTexts(), ['[예시] 1학년 1반 수학']);
+    // 학생 흐름
+    await watch.locator('.ins-stu').first().click();
+    await tp.getByRole('heading', { name: '흐름 · 최근부터' }).waitFor();
+    const tl = tp.getByTestId('timeline');
+    for (const k of ['수업', '활동', '스스로', '진단']) assert.ok(await tl.locator('.ins-ev-k', { hasText: k }).count() > 0, '흐름에 ' + k);
+    await shot(tp, '51-insights-student');
+    // 보호 모드 끄면 이름
+    await tp.getByRole('button', { name: '코드명 보호' }).click();
+    await tp.locator('.page-title').getByText(/예시학생\d\d/).waitFor();
+
+    // 휴대폰
+    const mp = await (await browser.newContext({ viewport: { width: 360, height: 740 }, isMobile: true, hasTouch: true, locale: 'ko-KR', timezoneId: 'Asia/Seoul' })).newPage();
+    await wire(mp, env, stats);
+    await mp.goto(base);
+    await mp.getByLabel('이메일').fill('teacher3@demo.link');
+    await mp.getByLabel('비밀번호').fill('demo-1234');
+    await mp.getByRole('button', { name: '로그인' }).click();
+    await mp.getByRole('heading', { name: '담당 학급' }).waitFor();
+    await mp.goto(base + '#/insights');
+    await mp.getByRole('heading', { name: '구간 히트맵 · 수업 × 구간' }).waitFor();
+    await noHScroll(mp);
+    await shot(mp, '52-insights-mobile');
+
+    assert.equal(stats.dialogs, 0);
+    assert.deepEqual(stats.errors.filter((e) => !/favicon/.test(e)), [], '콘솔 오류 없음');
+  } finally {
+    await browser.close();
+    srv.close();
+  }
+});

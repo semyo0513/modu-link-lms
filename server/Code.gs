@@ -11,14 +11,14 @@
  *
  * v2.2: 활동(교사: 만들기·열기/마감·제출 현황·서술 확인 / 학생: 풀이·재도전)
  *
- * 구역: [CORE] [SCHEMA] [TABLE] [AUTH] [ADMIN] [CLASS] [COCKPIT] [ITEMS] [SELF] [ACT] [HOME] [DIAG] [DEMO] [MENU]
+ * 구역: [CORE] [SCHEMA] [TABLE] [AUTH] [ADMIN] [CLASS] [COCKPIT] [ITEMS] [SELF] [ACT] [INSIGHT] [HOME] [DIAG] [DEMO] [MENU]
  */
 
 // ============================================================ [CORE]
 
 var APP = {
   NAME: '모두의 이음',
-  VERSION: '2.2.0',
+  VERSION: '2.3.0',
   SCHEMA_VERSION: 3,
   TZ: 'Asia/Seoul'
 };
@@ -2424,6 +2424,226 @@ def_('activity.submit', { roles: ['STUDENT'], lock: true }, function (ctx) {
   return result(row, g);
 });
 
+// ============================================================ [INSIGHT]
+// 분석(교사·슈퍼관리자, 담당 학급만): 학생은 코드로만 다룬다. 등급·순위·점수 없이 '어디서 막혔는지'를 보여 준다.
+
+function insightSince_(weeks) {
+  var w = intOr_(weeks, 4, 0, 52);
+  return w ? daysAgoDate_(w * 7 - 1) : '';
+}
+function obsOfClass_(classId, sessIds) {
+  return tbl_('Observations').rows.filter(function (o) {
+    return o.class_id === classId && !isTrue_(o.voided) && o.kind === 'OBS' && sessIds[o.session_id];
+  });
+}
+function splitTags_(t) { return String(t || '').split(/\s+/).filter(Boolean); }
+function median_(arr) {
+  if (!arr.length) return null;
+  var a = arr.slice().sort(function (x, y) { return x - y; }), m = Math.floor(a.length / 2);
+  return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+}
+function classSessions_(classId, since) {
+  return tbl_('Sessions').rows.filter(function (x) { return x.class_id === classId && x.status === 'ENDED' && (!since || String(x.date) >= since); })
+    .sort(function (a, b) { return String(a.date) < String(b.date) ? -1 : String(a.date) > String(b.date) ? 1 : (a.started_at < b.started_at ? -1 : 1); });
+}
+/** 학급의 과목 문항 시도(활동 + 스스로 학습) */
+function classAttempts_(cls, codes, since) {
+  var inClass = {}, best = latestItems_();
+  codes.forEach(function (c) { inClass[c] = 1; });
+  return tbl_('Attempts').rows.filter(function (a) {
+    if (!inClass[a.student_code]) return false;
+    var r = best[a.item_id];
+    if (!r || r.subject_id !== cls.subject_id || r.type === 'ESSAY') return false;
+    return !since || seoulDate_(a.created_at) >= since;
+  }).map(function (a) { return { a: a, r: best[a.item_id] }; });
+}
+
+def_('insights.class', { roles: ['SUPER', 'TEACHER'] }, function (ctx) {
+  var cls = requireClassTeacher_(ctx.user, ctx.payload.class_id);
+  var since = insightSince_(ctx.payload.weeks);
+  var codes = rosterCodes_(cls.class_id);
+  var sess = classSessions_(cls.class_id, since), sessIds = {};
+  sess.forEach(function (x) { sessIds[x.session_id] = x; });
+  var phases = phasesFor_(cls);
+  var phIdx = {};
+  phases.forEach(function (p, i) { phIdx[p.key] = i; });
+  var obs = obsOfClass_(cls.class_id, sessIds);
+
+  // 수업별 · 구간별 신호
+  var bySess = {};
+  sess.forEach(function (x) { bySess[x.session_id] = { session_id: x.session_id, date: String(x.date), G: 0, Y: 0, R: 0, students: {}, cells: phases.map(function () { return { G: 0, Y: 0, R: 0 }; }) }; });
+  var phaseTot = phases.map(function (p) { return { key: p.key, label: p.label, G: 0, Y: 0, R: 0 }; });
+  var tags = {}, methods = {}, resolveMin = [], stu = {};
+  codes.forEach(function (c) { stu[c] = { code: c, obs: 0, G: 0, Y: 0, R: 0, tags: {}, last_sig: '', last_at: '', recentYR: 0 }; });
+  var recentIds = {};
+  sess.slice(-3).forEach(function (x) { recentIds[x.session_id] = 1; });
+  obs.forEach(function (o) {
+    var sg = o.signal;
+    if (SIGNALS.indexOf(sg) < 0) return;
+    var b = bySess[o.session_id];
+    b[sg]++; b.students[o.student_code] = 1;
+    var pi = phIdx[o.phase];
+    if (pi !== undefined) { b.cells[pi][sg]++; phaseTot[pi][sg]++; }
+    splitTags_(o.tags).forEach(function (t) {
+      var x = tags[t] || (tags[t] = { tag: t, n: 0, students: {} });
+      x.n++; x.students[o.student_code] = 1;
+      if (stu[o.student_code]) stu[o.student_code].tags[t] = (stu[o.student_code].tags[t] || 0) + 1;
+    });
+    if (sg === 'R' && o.case_status === 'RESOLVED') {
+      if (o.support_method) methods[o.support_method] = (methods[o.support_method] || 0) + 1;
+      var m = (new Date(o.resolved_at) - new Date(o.created_at)) / 60000;
+      if (m >= 0 && m < 120) resolveMin.push(m);
+    }
+    var s = stu[o.student_code];
+    if (s) {
+      s.obs++; s[sg]++;
+      if (o.created_at > s.last_at) { s.last_at = o.created_at; s.last_sig = sg; }
+      if (recentIds[o.session_id] && sg !== 'G') s.recentYR++;
+    }
+  });
+  var sessions = sess.map(function (x) {
+    var b = bySess[x.session_id];
+    return { session_id: b.session_id, date: b.date, G: b.G, Y: b.Y, R: b.R, observed: Object.keys(b.students).length, cells: b.cells };
+  });
+
+  // 문항 시도: 단원별
+  var atts = classAttempts_(cls, codes, since), units = {}, uorder = [], perStu = {};
+  atts.forEach(function (w) {
+    var a = w.a, k = unitOf_(w.r);
+    if (!units[k]) { units[k] = { unit: k, stage: w.r.stage || '', n: 0, correct: 0, first: 0, first_ok: 0, hint: 0, students: {} }; uorder.push(k); }
+    var u = units[k];
+    u.n++; u.students[a.student_code] = 1;
+    if (isTrue_(a.is_correct)) u.correct++;
+    if (Number(a.hint_level) > 0) u.hint++;
+    if (String(a.attempt_no || '1') === '1') { u.first++; if (isTrue_(a.is_correct)) u.first_ok++; }
+    var ps = perStu[a.student_code] || (perStu[a.student_code] = { n: 0, correct: 0, self: 0 });
+    ps.n++; if (isTrue_(a.is_correct)) ps.correct++;
+    if (a.activity_id === SELF_ACT) ps.self++;
+  });
+  var ulist = uorder.map(function (k) {
+    var u = units[k];
+    return { unit: u.unit, stage: u.stage, n: u.n, rate: u.n ? u.correct / u.n : null, first_rate: u.first ? u.first_ok / u.first : null,
+      hint_rate: u.n ? u.hint / u.n : null, students: Object.keys(u.students).length };
+  }).filter(function (u) { return u.n >= 5; }).sort(function (a, b) { return a.rate - b.rate; });
+
+  // 살펴볼 학생: 최근 3회 수업에서 ▲·■ 2번 이상 · 문항 정답 60% 미만 · ■ 3번 이상(순위가 아니라 코드순 목록)
+  var watch = [];
+  codes.forEach(function (c) {
+    var s = stu[c], ps = perStu[c] || { n: 0, correct: 0, self: 0 };
+    var why = [];
+    if (s.recentYR >= 2) why.push('최근 3회 수업 ▲·■ ' + s.recentYR + '번');
+    if (ps.n >= 6 && ps.correct / ps.n < 0.6) why.push('문항 정답 ' + Math.round(ps.correct / ps.n * 100) + '%');
+    if (s.R >= 3) why.push('지원 ■ ' + s.R + '번');
+    if (!why.length) return;
+    var top = Object.keys(s.tags).sort(function (a, b) { return s.tags[b] - s.tags[a]; })[0] || '';
+    watch.push({ code: c, why: why, top_tag: top, last_sig: s.last_sig, R: s.R, Y: s.Y });
+  });
+  watch.sort(function (a, b) { return a.code < b.code ? -1 : 1; });
+
+  var tot = { G: 0, Y: 0, R: 0 };
+  sessions.forEach(function (x) { tot.G += x.G; tot.Y += x.Y; tot.R += x.R; });
+  var observedStu = codes.filter(function (c) { return stu[c].obs > 0; }).length;
+  var selfStu = codes.filter(function (c) { return perStu[c] && perStu[c].self > 0; }).length;
+  var tlist = Object.keys(tags).map(function (k) { return { tag: k, n: tags[k].n, students: Object.keys(tags[k].students).length }; })
+    .sort(function (a, b) { return b.n - a.n || (a.tag < b.tag ? -1 : 1); });
+  var mlist = Object.keys(methods).map(function (k) { return { method: k, n: methods[k] }; }).sort(function (a, b) { return b.n - a.n; });
+  var sm = subjectsMap_();
+  return {
+    class: { class_id: cls.class_id, title: cls.title, subject_name: sm[cls.subject_id] ? sm[cls.subject_id].name : '' },
+    since: since, phases: phases.map(function (p) { return { key: p.key, label: p.label }; }),
+    summary: { sessions: sessions.length, obs: tot.G + tot.Y + tot.R, G: tot.G, Y: tot.Y, R: tot.R, students: codes.length, observed_students: observedStu,
+      resolve_min: median_(resolveMin), attempts: atts.length, rate: atts.length ? atts.filter(function (w) { return isTrue_(w.a.is_correct); }).length / atts.length : null,
+      self_students: selfStu },
+    sessions: sessions, phase_totals: phaseTot, tags: tlist, methods: mlist, units: ulist, watch: watch, codes: codes.slice().sort()
+  };
+});
+
+/** 학생 한 명의 흐름(코드만) */
+def_('insights.student', { roles: ['SUPER', 'TEACHER'] }, function (ctx) {
+  var cls = requireClassTeacher_(ctx.user, ctx.payload.class_id);
+  var code = req_(ctx.payload.code, 20, '학생 코드');
+  var codes = rosterCodes_(cls.class_id);
+  if (codes.indexOf(code) < 0) throw err_('NOT_FOUND', '이 학급 학생이 아닙니다.');
+  var since = insightSince_(ctx.payload.weeks);
+  var sess = classSessions_(cls.class_id, since), sessIds = {};
+  sess.forEach(function (x) { sessIds[x.session_id] = x; });
+  var phases = phasesFor_(cls), phLabel = {};
+  phases.forEach(function (p) { phLabel[p.key] = p.label; });
+  var names = nameMap_();
+  var events = [];
+  var sig = { G: 0, Y: 0, R: 0 }, tags = {};
+  var perSess = {};
+  obsOfClass_(cls.class_id, sessIds).forEach(function (o) {
+    if (o.student_code !== code || SIGNALS.indexOf(o.signal) < 0) return;
+    sig[o.signal]++;
+    splitTags_(o.tags).forEach(function (t) { tags[t] = (tags[t] || 0) + 1; });
+    var ps = perSess[o.session_id] || (perSess[o.session_id] = { date: String(sessIds[o.session_id].date), G: 0, Y: 0, R: 0 });
+    ps[o.signal]++;
+    events.push({ type: 'OBS', at: o.created_at, date: seoulDate_(o.created_at), signal: o.signal, phase: phLabel[o.phase] || o.phase, tags: splitTags_(o.tags), memo: o.memo || '',
+      support: o.case_status === 'RESOLVED' ? (o.support_method || '지원 완료') : '', by: o.author_role || '' });
+  });
+  // 활동별 묶음
+  var acts = {};
+  tbl_('Activities').rows.forEach(function (a) { if (a.class_id === cls.class_id) acts[a.activity_id] = a; });
+  var actAgg = {}, selfDay = {}, best = latestItems_(), units = {}, uorder = [];
+  tbl_('Attempts').rows.forEach(function (a) {
+    if (a.student_code !== code) return;
+    if (since && seoulDate_(a.created_at) < since) return;
+    var r = best[a.item_id];
+    if (!r || r.subject_id !== cls.subject_id) return;
+    if (r.type !== 'ESSAY') {
+      var k = unitOf_(r);
+      if (!units[k]) { units[k] = { unit: k, n: 0, correct: 0 }; uorder.push(k); }
+      units[k].n++; if (isTrue_(a.is_correct)) units[k].correct++;
+    }
+    if (a.activity_id === SELF_ACT) {
+      var d = seoulDate_(a.created_at), x = selfDay[d] || (selfDay[d] = { n: 0, correct: 0, at: a.created_at });
+      x.n++; if (isTrue_(a.is_correct)) x.correct++;
+      if (a.created_at > x.at) x.at = a.created_at;
+      return;
+    }
+    var act = acts[a.activity_id];
+    if (!act) return;
+    var g = actAgg[a.activity_id] || (actAgg[a.activity_id] = { items: {}, at: a.created_at, hint: 0 });
+    var it = g.items[a.item_id] || (g.items[a.item_id] = { n: 0, ok: false, first: false, essay: r.type === 'ESSAY' });
+    it.n++;
+    if (isTrue_(a.is_correct)) { it.ok = true; if (it.n === 1) it.first = true; }
+    if (Number(a.hint_level) > 0) g.hint++;
+    if (a.created_at > g.at) g.at = a.created_at;
+  });
+  Object.keys(actAgg).forEach(function (id) {
+    var g = actAgg[id], act = acts[id], ids = parseJson_(act.item_ids_json, []);
+    var list = Object.keys(g.items).map(function (k) { return g.items[k]; }).filter(function (x) { return !x.essay; });
+    events.push({ type: 'ACT', at: g.at, date: seoulDate_(g.at), activity_id: id, title: act.title, kind: act.kind, total: ids.length,
+      done: Object.keys(g.items).length, correct: list.filter(function (x) { return x.ok; }).length, first: list.filter(function (x) { return x.first; }).length,
+      graded: list.length, hint: g.hint });
+  });
+  Object.keys(selfDay).forEach(function (d) {
+    events.push({ type: 'SELF', at: selfDay[d].at, date: d, n: selfDay[d].n, correct: selfDay[d].correct });
+  });
+  tbl_('SelfTests').rows.forEach(function (t) {
+    if (t.student_code !== code || t.status !== 'DONE' || t.subject_id !== cls.subject_id) return;
+    if (since && seoulDate_(t.finished_at) < since) return;
+    var r = parseJson_(t.result_json, {});
+    events.push({ type: 'DIAG', at: t.finished_at, date: seoulDate_(t.finished_at), total: r.total || 0, correct: r.correct || 0,
+      units: (r.units || []).map(function (u) { return { unit: u.unit, level: u.level }; }) });
+  });
+  // 다음 차시 약속(교사 메모)에 이 학생 코드가 나온 경우
+  tbl_('Comments').rows.forEach(function (c) {
+    if (c.class_id !== cls.class_id || c.kind !== 'REFLECTION' || isTrue_(c.voided) || !sessIds[c.session_id]) return;
+    if (String(c.body).indexOf(code) < 0) return;
+    events.push({ type: 'NOTE', at: c.created_at, date: seoulDate_(c.created_at), body: c.body, by: names[String(c.author_email).toLowerCase()] || '' });
+  });
+  events.sort(function (a, b) { return a.at < b.at ? 1 : a.at > b.at ? -1 : 0; });
+  var ulist = uorder.map(function (k) { var u = units[k]; return { unit: u.unit, n: u.n, correct: u.correct, level: levelOf_(u.correct, u.n) }; });
+  var trend = sess.map(function (x) { var p = perSess[x.session_id]; return { date: String(x.date), G: p ? p.G : 0, Y: p ? p.Y : 0, R: p ? p.R : 0 }; });
+  return {
+    code: code, class: { class_id: cls.class_id, title: cls.title }, since: since,
+    signals: sig, tags: Object.keys(tags).map(function (k) { return { tag: k, n: tags[k] }; }).sort(function (a, b) { return b.n - a.n; }),
+    units: ulist, trend: trend, events: events.slice(0, 200)
+  };
+});
+
 // ============================================================ [HOME]
 
 function myClasses_(user) {
@@ -2771,8 +2991,9 @@ def_('seedDemo', { roles: SUPER, lock: true }, function (ctx) {
   plan.forEach(function (pl) {
     seq[pl.cls] = (seq[pl.cls] || 0) + 1;
     var k = seq[pl.cls];
-    var started = at(pl.d, pl.hh, 0), plog = [], off = 0;
-    phases.forEach(function (ph) { plog.push({ p: ph.key, at: addSec(started, off * 60) }); off += ph.min + Math.floor(rnd() * 3) - 1; });
+    var started = at(pl.d, pl.hh, 0), plog = [], off = 0, phOff = [];
+    phases.forEach(function (ph) { phOff.push(off); plog.push({ p: ph.key, at: addSec(started, off * 60) }); off += ph.min + Math.floor(rnd() * 3) - 1; });
+    phOff.push(off);
     var ended = addSec(started, off * 60);
     var sid = 'DEMO-SE' + (pl.cls === DEMO_CLASS ? 'M' : 'E') + (k < 10 ? '0' : '') + k;
     var unit = pl.units[Math.min(pl.units.length - 1, Math.floor((k - 1) / (pl.cls === DEMO_CLASS ? 1.3 : 2.6)))];
@@ -2784,10 +3005,12 @@ def_('seedDemo', { roles: SUPER, lock: true }, function (ctx) {
       if (rnd() > 0.62) return;   // 그날 관찰하지 못한 학생도 있다
       var times = rnd() < 0.3 ? 2 : 1;
       for (var t = 0; t < times; t++) {
-        var p = st.base + (35 - pl.d) * 0.004 - (st.weak[unit] ? 0.28 : 0);
-        var x = rnd(), sig = x < p ? 'G' : x < p + (1 - p) * 0.62 ? 'Y' : 'R';
-        var phIdx = 1 + Math.floor(rnd() * 2), phStart = (phIdx === 1 ? 7 : 22) * 60;
-        var el = phStart + Math.floor(rnd() * (phIdx === 1 ? 14 : 17) * 60);
+        var x = rnd(), xp = rnd();
+        // 구간: 도입 12% · 개념 38% · 연습 42% · 정리 8% — 연습 구간이 가장 어렵고, 도입·정리는 조금 쉽다
+        var phIdx = xp < 0.12 ? 0 : xp < 0.5 ? 1 : xp < 0.92 ? 2 : 3;
+        var p = st.base + (35 - pl.d) * 0.004 - (st.weak[unit] ? 0.28 : 0) + [0.08, 0, -0.07, 0.1][phIdx];
+        var sig = x < p ? 'G' : x < p + (1 - p) * 0.62 ? 'Y' : 'R';
+        var el = phOff[phIdx] * 60 + 20 + Math.floor(rnd() * Math.max(1, (phOff[phIdx + 1] - phOff[phIdx]) * 60 - 40));
         var te = pl.teachers[rnd() < 0.55 ? 0 : 1];
         var tags = [];
         if (sig !== 'G') {

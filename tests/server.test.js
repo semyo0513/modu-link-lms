@@ -896,3 +896,44 @@ test('활동: 만들기 검사 · 제출 현황(학생×문항, 코드명) · �
   fail(env.call('activity.results', { activity_id: 'DEMO-A6' }, sx), 'FORBIDDEN');
   fail(env.call('activity.review', { attempt_id: pend.attempt_id, feedback: 'x' }, sx), 'FORBIDDEN');
 });
+
+// ---------------------------------------------------------------- v2.3 분석
+test('분석: 학급 요약·구간·히트맵·태그·단원·살펴볼 학생(코드만) · 기간 · 학생 흐름 · 권한', () => {
+  const { env, login } = fullDemo();
+  const t1 = login('teacher1@demo.link');
+  const all = ok(env.call('insights.class', { class_id: 'DEMO-C1', weeks: 0 }, t1));
+  const w2 = ok(env.call('insights.class', { class_id: 'DEMO-C1', weeks: 2 }, t1));
+  assert.ok(all.summary.sessions >= 8 && w2.summary.sessions < all.summary.sessions, '기간을 줄이면 수업 수가 줄어듦');
+  assert.equal(all.phases.length, 4);
+  assert.ok(all.phase_totals.every((p) => p.G + p.Y + p.R > 0), '네 구간 모두 관찰이 있음');
+  const share = (p) => (p.Y + p.R) / (p.G + p.Y + p.R);
+  assert.ok(share(all.phase_totals[2]) > share(all.phase_totals[0]), '연습 구간이 도입보다 ▲·■ 비율이 높음');
+  // 히트맵 칸 합 = 수업 합 = 요약
+  const cellSum = all.sessions.reduce((n, s) => n + s.cells.reduce((m, c) => m + c.G + c.Y + c.R, 0), 0);
+  assert.equal(cellSum, all.summary.obs);
+  const live = env.sheetRows('Observations').filter((o) => o.class_id === 'DEMO-C1' && o.voided !== 'TRUE').length;
+  assert.equal(all.summary.obs, live, '취소한 관찰은 빼고');
+  assert.ok(all.tags.length >= 3 && all.tags[0].n >= all.tags[1].n);
+  assert.ok(all.methods.length >= 2 && all.summary.resolve_min > 0);
+  assert.ok(all.units.length >= 5 && all.units[0].rate <= all.units[all.units.length - 1].rate, '정답률 낮은 단원부터');
+  assert.ok(all.watch.length >= 3 && all.watch.every((w) => w.why.length >= 1));
+  assert.equal(all.codes.length, 30);
+  const raw = JSON.stringify(all);
+  assert.ok(!/@demo\.link|예시학생/.test(raw), '이름·이메일 없음');
+  // 학생 흐름
+  const code = all.watch[0].code;
+  const st = ok(env.call('insights.student', { class_id: 'DEMO-C1', code, weeks: 0 }, t1));
+  const types = new Set(st.events.map((e) => e.type));
+  ['OBS', 'ACT', 'SELF', 'DIAG'].forEach((t) => assert.ok(types.has(t), '흐름에 ' + t));
+  assert.ok(st.events[0].at >= st.events[st.events.length - 1].at, '최근부터');
+  assert.equal(st.trend.length, all.sessions.length);
+  assert.ok(!/@demo\.link|예시학생/.test(JSON.stringify(st)));
+  // 권한: 다른 학급·학생·학급 밖 코드
+  fail(env.call('insights.class', { class_id: 'DEMO-C2' }, t1), 'FORBIDDEN');
+  fail(env.call('insights.student', { class_id: 'DEMO-C1', code: 'SZZZZZ' }, t1), 'NOT_FOUND');
+  fail(env.call('insights.class', { class_id: 'DEMO-C1' }, login('student01@demo.link')), 'FORBIDDEN');
+  const t3 = login('teacher3@demo.link');
+  const eng = ok(env.call('insights.class', { class_id: 'DEMO-C2' }, t3));
+  assert.ok(eng.summary.sessions >= 6 && eng.units.length >= 3);
+  fail(env.call('insights.class', { class_id: 'DEMO-C1', weeks: 99 }, t1), 'INVALID');
+});
