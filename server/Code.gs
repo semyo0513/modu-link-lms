@@ -7,15 +7,15 @@
  *   2) 함수 목록에서 setup 선택 → 실행 → 권한 승인
  *   3) 배포 → 새 배포 → 웹 앱 (실행: 나 / 액세스: 모든 사용자) → URL(/exec) 전달
  *
- * 구역: [CORE] [SCHEMA] [TABLE] [AUTH] [ADMIN] [CLASS] [HOME] [DIAG] [DEMO] [MENU]
+ * 구역: [CORE] [SCHEMA] [TABLE] [AUTH] [ADMIN] [CLASS] [COCKPIT] [ITEMS] [HOME] [DIAG] [DEMO] [MENU]
  */
 
 // ============================================================ [CORE]
 
 var APP = {
   NAME: '모두의 이음',
-  VERSION: '1.1.0',
-  SCHEMA_VERSION: 1,
+  VERSION: '2.0.0',
+  SCHEMA_VERSION: 2,
   TZ: 'Asia/Seoul'
 };
 
@@ -57,6 +57,7 @@ function dispatch(req) {
   REQ_ = { t: {}, cfg: null };
   req = req || {};
   var requestId = typeof req.requestId === 'string' ? req.requestId.slice(0, 64) : '';
+  var t0 = Date.now();
   try {
     if (typeof req.action !== 'string') throw err_('BAD_REQUEST', 'action이 없습니다.');
     var def = ACTIONS[req.action];
@@ -68,7 +69,7 @@ function dispatch(req) {
       if (def.roles && def.roles.indexOf(ctx.user.role) < 0) throw err_('FORBIDDEN', '권한이 없습니다.');
     }
     var data = def.lock ? withLock_(function () { return def.fn(ctx); }) : def.fn(ctx);
-    return { ok: true, data: data === undefined ? null : data, requestId: requestId };
+    return { ok: true, data: data === undefined ? null : data, requestId: requestId, ms: Date.now() - t0 };
   } catch (e) {
     if (e && e.code) return { ok: false, error: { code: e.code, message: e.userMessage || e.message }, requestId: requestId };
     try { console.error(e && e.stack ? e.stack : e); } catch (x) {}
@@ -165,7 +166,7 @@ var SCHEMA = {
   Activities: ['activity_id', 'class_id', 'title', 'kind', 'item_ids_json', 'open_at', 'close_at', 'retry_max', 'status', 'created_by', 'created_at'],
   Attempts: ['attempt_id', 'client_event_id', 'activity_id', 'class_id', 'student_code', 'item_id', 'item_version', 'variant_json',
     'attempt_no', 'response', 'is_correct', 'review_status', 'feedback', 'hint_level', 'error_tag', 'seconds', 'sim_summary_json', 'created_at'],
-  Sessions: ['session_id', 'class_id', 'date', 'period', 'status', 'current_phase', 'phase_log_json', 'started_at', 'ended_at', 'updated_at'],
+  Sessions: ['session_id', 'class_id', 'date', 'period', 'status', 'current_phase', 'phase_log_json', 'started_at', 'ended_at', 'updated_at', 'obs_from_row', 'started_by', 'phases_json'],
   Observations: ['obs_id', 'client_event_id', 'session_id', 'class_id', 'student_code', 'author_email', 'author_role', 'kind', 'signal',
     'tags', 'memo', 'phase', 'elapsed_sec', 'case_status', 'claimed_by', 'resolved_at', 'support_method', 'voided', 'created_at', 'updated_at'],
   Comments: ['comment_id', 'class_id', 'obs_id', 'session_id', 'kind', 'author_email', 'body', 'done', 'voided', 'created_at'],
@@ -324,8 +325,37 @@ function sheet_(name) {
   return sh;
 }
 
+// 작은 기준 표(과목·학급·구성원·설정)는 캐시에 60초 보관한다. 쓰기는 세대 값을 지워 즉시 무효화한다.
+// 세대 값을 시트를 읽기 '전에' 정하므로, 읽는 도중 쓰기가 끼면 그 사본은 고아가 되어 쓰이지 않는다.
+var TABLE_CACHE = { Subjects: 1, Classes: 1, Members: 1, Config: 1 };
+function tcBump_(name) {
+  if (!TABLE_CACHE[name]) return;
+  try { CacheService.getScriptCache().remove('tg:' + name); } catch (e) {}
+}
+
 function tbl_(name) {
   if (REQ_.t[name]) return REQ_.t[name];
+  var useCache = TABLE_CACHE[name] && !REQ_.locked;
+  var cache = useCache ? CacheService.getScriptCache() : null;
+  var gen = null;
+  if (useCache) {
+    try {
+      gen = cache.get('tg:' + name);
+      if (gen) {
+        var hit = cache.get('tc:' + name + ':' + gen);
+        if (hit) {
+          var snap = JSON.parse(hit);
+          var idx0 = {};
+          snap.headers.forEach(function (h, i) { if (h && idx0[h] === undefined) idx0[h] = i; });
+          var shc = ss_().getSheetByName(name);
+          if (shc) return (REQ_.t[name] = { name: name, sheet: shc, headers: snap.headers, idx: idx0, rows: snap.rows });
+        }
+      } else {
+        gen = rand_(8);
+        cache.put('tg:' + name, gen, 21600);
+      }
+    } catch (e) { gen = null; }
+  }
   var sh = sheet_(name);
   var lr = sh.getLastRow(), lc = sh.getLastColumn();
   var vals = (lr > 0 && lc > 0) ? sh.getRange(1, 1, lr, lc).getValues() : [[]];
@@ -344,6 +374,9 @@ function tbl_(name) {
   }
   var t = { name: name, sheet: sh, headers: headers, idx: idx, rows: rows };
   REQ_.t[name] = t;
+  if (useCache && gen) {
+    try { cache.put('tc:' + name + ':' + gen, JSON.stringify({ headers: headers, rows: rows }), 60); } catch (e) {}
+  }
   return t;
 }
 
@@ -359,7 +392,9 @@ function addRows_(name, objs) {
   var start = t.sheet.getLastRow() + 1;
   t.sheet.getRange(start, 1, arr.length, t.headers.length).setValues(arr);
   delete REQ_.t[name];
+  tcBump_(name);
   if (name === 'Config') REQ_.cfg = null;
+  return start;
 }
 
 function updRow_(name, row, patch) {
@@ -369,6 +404,7 @@ function updRow_(name, row, patch) {
     t.sheet.getRange(row._r, t.idx[k] + 1).setValue(cell_(patch[k]));
     row[k] = patch[k] === null || patch[k] === undefined ? '' : String(patch[k]);
   });
+  tcBump_(name);
   if (name === 'Config') REQ_.cfg = null;
 }
 
@@ -385,6 +421,7 @@ function keepRows_(name, pred) {
     t.sheet.getRange(2, 1, arr.length, t.headers.length).setValues(arr);
   }
   delete REQ_.t[name];
+  tcBump_(name);
   return removed;
 }
 
@@ -971,6 +1008,7 @@ function setCol_(name, col, updates) {
   });
   rng.setValues(vals);
   delete REQ_.t[name];
+  tcBump_(name);
 }
 
 function layoutOf_(cls) {
@@ -1060,6 +1098,523 @@ def_('roster.get', { roles: ['SUPER', 'TEACHER'] }, function (ctx) {
   });
   if (reveal) audit_(ctx.user.email, 'roster.reveal', cls.class_id, 'ok');
   return { class: classView_(cls, subjectsMap_()), students: students, teachers: teachers, revealed: reveal };
+});
+
+// ============================================================ [COCKPIT]
+// 세션 상태(세션 행 + 이 세션의 관찰 목록 + rev)는 캐시에 두고, 기준은 언제나 시트다.
+// 갱신 요청(radar.poll)은 rev가 같으면 시트를 읽지 않고 바로 돌려준다.
+
+var SIGNALS = ['G', 'Y', 'R'];
+
+function obsGen_() {
+  var c = CacheService.getScriptCache();
+  var g = c.get('obsgen');
+  if (!g) { g = rand_(6); c.put('obsgen', g, 21600); }
+  return g;
+}
+function sessKey_(sid) { return 'ss:' + obsGen_() + ':' + sid; }
+
+function phasesFor_(cls) {
+  var ph = parseJson_(cls && cls.phases_json, null) || parseJson_(configGet_('phases_json', ''), null) || DEFAULT_PHASES;
+  return Array.isArray(ph) && ph.length ? ph : DEFAULT_PHASES;
+}
+
+/** 담당 학급 권한(2분 캐시) — 갱신 요청마다 구성원 표를 읽지 않기 위해 */
+function classPerm_(user, classId) {
+  if (user.role === 'SUPER') return;
+  var c = CacheService.getScriptCache(), k = 'pm:' + user.email + ':' + classId;
+  if (c.get(k)) return;
+  requireClassTeacher_(user, classId);
+  c.put(k, '1', 120);
+}
+
+function obsCompact_(r) {
+  return {
+    id: r.obs_id, ce: r.client_event_id, code: r.student_code, sig: r.signal, tags: r.tags ? String(r.tags).split(' ').filter(String) : [],
+    memo: r.memo, ph: r.phase, el: Number(r.elapsed_sec) || 0, cs: r.case_status, cb: r.claimed_by, ra: r.resolved_at,
+    sm: r.support_method, au: String(r.author_email || '').toLowerCase(), ar: r.author_role, v: r.voided === 'TRUE' || r.voided === 'true',
+    at: r.created_at, up: r.updated_at, r: r._r
+  };
+}
+
+function sessView_(row) {
+  return {
+    session_id: row.session_id, class_id: row.class_id, date: row.date, period: row.period, status: row.status,
+    current_phase: row.current_phase, phase_log: parseJson_(row.phase_log_json, []), phases: parseJson_(row.phases_json, null) || DEFAULT_PHASES,
+    started_at: row.started_at, ended_at: row.ended_at, obs_from_row: Number(row.obs_from_row) || 2, _r: row._r
+  };
+}
+
+/** 세션 상태 읽기: 캐시 → 없으면 시트에서 다시 만든다 */
+function sessLoad_(sid) {
+  sid = req_(sid, 40, '세션');
+  var c = CacheService.getScriptCache(), key = sessKey_(sid);
+  var hit = c.get(key);
+  if (hit) return JSON.parse(hit);
+  var row = findRow_(tbl_('Sessions'), function (r) { return r.session_id === sid; });
+  if (!row) throw err_('NOT_FOUND', '수업 세션을 찾을 수 없습니다.');
+  var sess = sessView_(row);
+  // 이 세션의 관찰: 세션 시작 때의 시트 위치부터만 읽는다(기록이 쌓여도 느려지지 않게)
+  var t = tbl_('Observations');
+  var sh = t.sheet, lr = sh.getLastRow(), from = Math.max(2, sess.obs_from_row);
+  var obs = [];
+  if (lr >= from) {
+    var vals = sh.getRange(from, 1, lr - from + 1, t.headers.length).getValues();
+    vals.forEach(function (v, i) {
+      if (norm_(v[t.idx.session_id]) !== sid) return;
+      var o = { _r: from + i };
+      t.headers.forEach(function (h, j) { if (h) o[h] = norm_(v[j]); });
+      obs.push(obsCompact_(o));
+    });
+  }
+  var codes = rosterCodes_(sess.class_id);
+  var st = { sess: sess, obs: obs, codes: codes, rev: Date.now() };
+  sessPut_(st);
+  return st;
+}
+function sessPut_(st) {
+  var c = CacheService.getScriptCache(), key = sessKey_(st.sess.session_id);
+  try { c.put(key, JSON.stringify(st), 21600); } catch (e) { c.remove(key); }
+}
+function sessBump_(st) { st.rev = Math.max(Date.now(), (Number(st.rev) || 0) + 1); sessPut_(st); }
+
+function rosterCodes_(classId) {
+  var today = todaySeoul_(), byEmail = {};
+  tbl_('Accounts').rows.forEach(function (a) { if (a.student_code) byEmail[a.email.toLowerCase()] = a.student_code; });
+  var out = [];
+  tbl_('Members').rows.forEach(function (m) {
+    if (m.class_id === classId && m.member_role === 'STUDENT' && isActiveMember_(m, today) && byEmail[m.email.toLowerCase()]) out.push(byEmail[m.email.toLowerCase()]);
+  });
+  return out;
+}
+
+function myClassRole_(user, classId) {
+  var c = CacheService.getScriptCache(), k = 'cr:' + user.email + ':' + classId;
+  var hit = c.get(k);
+  if (hit) return hit;
+  var role = myClassRole0_(user, classId);
+  c.put(k, role, 300);
+  return role;
+}
+function myClassRole0_(user, classId) {
+  if (user.role === 'SUPER') {
+    var m0 = findRow_(tbl_('Members'), function (m) { return m.class_id === classId && m.email.toLowerCase() === user.email && isActiveMember_(m); });
+    return m0 ? m0.class_role : '관리자';
+  }
+  var m = findRow_(tbl_('Members'), function (x) { return x.class_id === classId && x.email.toLowerCase() === user.email && isActiveMember_(x); });
+  return m ? m.class_role : '교사';
+}
+
+/** 사용자별 응답: 이메일은 빼고 '내 기록' 표시만 */
+function obsOut_(obs, user, roleByEmail) {
+  return obs.map(function (o) {
+    return { id: o.id, ce: o.ce, code: o.code, sig: o.sig, tags: o.tags, memo: o.memo, ph: o.ph, el: o.el, cs: o.cs,
+      cbMe: !!o.cb && o.cb === user.email, cbRole: o.cb ? (roleByEmail[o.cb] || '교사') : '', ra: o.ra, sm: o.sm,
+      mine: o.au === user.email, ar: o.ar, v: o.v, at: o.at, up: o.up };
+  });
+}
+function roleMap_(classId) {
+  var m = {};
+  tbl_('Members').rows.forEach(function (x) { if (x.class_id === classId && x.member_role === 'TEACHER') m[x.email.toLowerCase()] = x.class_role; });
+  return m;
+}
+
+function sessOut_(st) {
+  var s = st.sess;
+  return { session_id: s.session_id, class_id: s.class_id, date: s.date, status: s.status, current_phase: s.current_phase,
+    phase_log: s.phase_log, phases: s.phases, started_at: s.started_at, ended_at: s.ended_at };
+}
+
+/** 콕핏 전체 상태(처음 열 때) */
+function cockpitState_(user, st, reveal) {
+  var cls = findRow_(tbl_('Classes'), function (c) { return c.class_id === st.sess.class_id; });
+  var accts = {};
+  tbl_('Accounts').rows.forEach(function (a) { accts[a.email.toLowerCase()] = a; });
+  var today = todaySeoul_();
+  var students = [];
+  tbl_('Members').rows.forEach(function (m) {
+    if (m.class_id !== st.sess.class_id || m.member_role !== 'STUDENT' || !isActiveMember_(m, today)) return;
+    var a = accts[m.email.toLowerCase()] || {};
+    if (!a.student_code) return;
+    var o = { code: a.student_code, seat_row: Number(m.seat_row) || 0, seat_col: Number(m.seat_col) || 0 };
+    if (reveal) o.name = a.name || '';
+    students.push(o);
+  });
+  students.sort(function (a, b) { return (a.seat_row - b.seat_row) || (a.seat_col - b.seat_col) || (a.code < b.code ? -1 : 1); });
+  var subj = cls ? findRow_(tbl_('Subjects'), function (x) { return x.subject_id === cls.subject_id; }) : null;
+  var rm = roleMap_(st.sess.class_id);
+  if (reveal) audit_(user.email, 'cockpit.reveal', st.sess.session_id, 'ok');
+  return {
+    session: sessOut_(st), rev: st.rev, server_time: nowIso_(),
+    class: cls ? classView_(cls, subjectsMap_()) : null,
+    students: students, revealed: !!reveal,
+    tags: subj ? parseJson_(subj.tags_json, []) : COMMON_TAGS,
+    my_role: myClassRole_(user, st.sess.class_id),
+    obs: obsOut_(st.obs, user, rm)
+  };
+}
+
+def_('session.start', { roles: ['SUPER', 'TEACHER'], lock: true }, function (ctx) {
+  var p = ctx.payload;
+  var cls = requireClassTeacher_(ctx.user, p.class_id);
+  var today = todaySeoul_();
+  var t = tbl_('Sessions');
+  var live = t.rows.filter(function (r) { return r.class_id === cls.class_id && r.status === 'LIVE'; });
+  var cur = null;
+  live.forEach(function (r) {
+    if (String(r.date).slice(0, 10) === today && !cur) cur = r;
+    else updRow_('Sessions', r, { status: 'ENDED', ended_at: r.ended_at || nowIso_(), updated_at: nowIso_() });   // 지난 날 미종료 세션 정리
+  });
+  var joined = !!cur;
+  if (!cur) {
+    var phases = phasesFor_(cls);
+    var now = nowIso_();
+    var obj = { session_id: newId_('SE'), class_id: cls.class_id, date: today, period: str_(p.period, 10), status: 'LIVE',
+      current_phase: phases[0].key, phase_log_json: JSON.stringify([{ p: phases[0].key, at: now }]), started_at: now, ended_at: '', updated_at: now,
+      obs_from_row: String(tbl_('Observations').sheet.getLastRow() + 1), started_by: ctx.user.email, phases_json: JSON.stringify(phases) };
+    addRows_('Sessions', [obj]);
+    audit_(ctx.user.email, 'session.start', obj.session_id, cls.class_id);
+    cur = obj;
+  }
+  var st = sessLoad_(cur.session_id);
+  var out = cockpitState_(ctx.user, st, p.reveal === true);
+  out.joined = joined;
+  return out;
+});
+
+def_('session.state', { roles: ['SUPER', 'TEACHER'] }, function (ctx) {
+  var st = sessLoad_(ctx.payload.session_id);
+  classPerm_(ctx.user, st.sess.class_id);
+  return cockpitState_(ctx.user, st, ctx.payload.reveal === true);
+});
+
+/** 학급의 진행 중 세션(콕핏 목록·학급 화면용) */
+def_('session.live', { roles: ['SUPER', 'TEACHER'] }, function (ctx) {
+  var today = todaySeoul_();
+  var mine = {};
+  myClasses_(ctx.user).forEach(function (c) { mine[c.class_id] = c; });
+  return tbl_('Sessions').rows.filter(function (r) { return r.status === 'LIVE' && String(r.date).slice(0, 10) === today && mine[r.class_id]; })
+    .map(function (r) { return { session_id: r.session_id, class_id: r.class_id, started_at: r.started_at, current_phase: r.current_phase }; });
+});
+
+def_('radar.poll', { roles: ['SUPER', 'TEACHER'] }, function (ctx) {
+  var st = sessLoad_(ctx.payload.session_id);
+  classPerm_(ctx.user, st.sess.class_id);
+  if (String(ctx.payload.rev || '') === String(st.rev)) return { rev: st.rev, unchanged: true, server_time: nowIso_() };
+  return { rev: st.rev, session: sessOut_(st), obs: obsOut_(st.obs, ctx.user, roleMap_(st.sess.class_id)), server_time: nowIso_() };
+});
+
+/** 관찰 행 칸 쓰기: 위치가 바뀌었으면(예시 데이터 정리 등) 다시 찾는다 */
+function obsWrite_(o, patch) {
+  var t = tbl_('Observations');
+  var r = o.r;
+  if (!r || norm_(t.sheet.getRange(r, t.idx.obs_id + 1).getValue()) !== o.id) {
+    var row = findRow_(t, function (x) { return x.obs_id === o.id; });
+    if (!row) throw err_('NOT_FOUND', '관찰 기록을 찾을 수 없습니다.');
+    r = o.r = row._r;
+  }
+  Object.keys(patch).forEach(function (k) { t.sheet.getRange(r, t.idx[k] + 1).setValue(cell_(patch[k])); });
+}
+
+function findObs_(st, p) {
+  var o = null;
+  if (p.obs_id) o = st.obs.filter(function (x) { return x.id === p.obs_id; })[0];
+  else if (p.client_event_id) o = st.obs.filter(function (x) { return x.ce === p.client_event_id; })[0];
+  if (!o) throw err_('NOT_FOUND', '관찰 기록을 찾을 수 없습니다.');
+  return o;
+}
+
+function cleanTags_(tags) {
+  if (!Array.isArray(tags)) tags = str_(tags, 300).split(/[\s,]+/);
+  return tags.map(function (t) { t = String(t).trim(); return t && t.charAt(0) !== '#' ? '#' + t : t; })
+    .filter(function (t, i, a) { return t && t.length <= 30 && a.indexOf(t) === i; }).slice(0, 8);
+}
+
+/** 신호 기록(새로 만들기 또는 같은 client_event_id면 신호·태그·메모 수정). 재전송해도 한 건만 남는다. */
+def_('obs.upsert', { roles: ['SUPER', 'TEACHER'], lock: true }, function (ctx) {
+  var p = ctx.payload;
+  var st = sessLoad_(p.session_id);
+  classPerm_(ctx.user, st.sess.class_id);
+  var ce = req_(p.client_event_id, 64, '이벤트 ID');
+  var sig = oneOf_(p.signal, SIGNALS, '신호');
+  var tags = cleanTags_(p.tags || []);
+  var memo = str_(p.memo, 200, '메모');
+  var now = nowIso_();
+  var ex = st.obs.filter(function (x) { return x.ce === ce; })[0];
+  if (ex) {
+    if (ex.au !== ctx.user.email) throw err_('FORBIDDEN', '다른 교사의 기록은 고칠 수 없습니다.');
+    var patch = { signal: sig, tags: tags.join(' '), memo: memo, updated_at: now };
+    if (sig === 'R' && !ex.cs) patch.case_status = 'OPEN';
+    if (sig !== 'R' && ex.cs === 'OPEN') patch.case_status = '';
+    obsWrite_(ex, patch);
+    ex.sig = sig; ex.tags = tags; ex.memo = memo; ex.up = now;
+    if (patch.case_status !== undefined) ex.cs = patch.case_status;
+    sessBump_(st);
+    return { obs: obsOut_([ex], ctx.user, {})[0], rev: st.rev };
+  }
+  var code = req_(p.student_code, 12, '학생');
+  if (st.codes.indexOf(code) < 0) throw err_('INVALID', '이 학급 학생이 아닙니다.');
+  var startMs = new Date(st.sess.started_at).getTime() || Date.now();
+  var obj = { obs_id: newId_('O'), client_event_id: ce, session_id: st.sess.session_id, class_id: st.sess.class_id, student_code: code,
+    author_email: ctx.user.email, author_role: myClassRole_(ctx.user, st.sess.class_id), kind: 'OBS', signal: sig, tags: tags.join(' '), memo: memo,
+    phase: st.sess.current_phase, elapsed_sec: String(Math.max(0, Math.round((Date.now() - startMs) / 1000))),
+    case_status: sig === 'R' ? 'OPEN' : '', claimed_by: '', resolved_at: '', support_method: '', voided: '', created_at: now, updated_at: now };
+  obj._r = addRows_('Observations', [obj]);
+  var o = obsCompact_(obj);
+  st.obs.push(o);
+  sessBump_(st);
+  return { obs: obsOut_([o], ctx.user, {})[0], rev: st.rev };
+});
+
+def_('obs.void', { roles: ['SUPER', 'TEACHER'], lock: true }, function (ctx) {
+  var st = sessLoad_(ctx.payload.session_id);
+  classPerm_(ctx.user, st.sess.class_id);
+  var o = findObs_(st, ctx.payload);
+  if (o.au !== ctx.user.email) throw err_('FORBIDDEN', '본인이 남긴 기록만 취소할 수 있습니다.');
+  if (!o.v) { obsWrite_(o, { voided: 'TRUE', updated_at: nowIso_() }); o.v = true; sessBump_(st); }
+  return { rev: st.rev };
+});
+
+def_('case.claim', { roles: ['SUPER', 'TEACHER'], lock: true }, function (ctx) {
+  var st = sessLoad_(ctx.payload.session_id);
+  classPerm_(ctx.user, st.sess.class_id);
+  var o = findObs_(st, ctx.payload);
+  if (o.v || o.sig !== 'R') throw err_('INVALID', '지원 요청이 아닙니다.');
+  if (o.cs === 'RESOLVED') throw err_('CONFLICT', '이미 지원이 끝났습니다.');
+  if (o.cs === 'CLAIMED' && o.cb !== ctx.user.email) {
+    throw err_('CONFLICT', '이미 ' + (roleMap_(st.sess.class_id)[o.cb] || '다른 교사') + '가 가고 있습니다.');
+  }
+  if (o.cs !== 'CLAIMED') { obsWrite_(o, { case_status: 'CLAIMED', claimed_by: ctx.user.email, updated_at: nowIso_() }); o.cs = 'CLAIMED'; o.cb = ctx.user.email; sessBump_(st); }
+  return { rev: st.rev };
+});
+
+def_('case.resolve', { roles: ['SUPER', 'TEACHER'], lock: true }, function (ctx) {
+  var st = sessLoad_(ctx.payload.session_id);
+  classPerm_(ctx.user, st.sess.class_id);
+  var o = findObs_(st, ctx.payload);
+  if (o.cs !== 'RESOLVED') {
+    var now = nowIso_(), sm = str_(ctx.payload.support_method, 50, '지원 방법');
+    var patch = { case_status: 'RESOLVED', resolved_at: now, support_method: sm, updated_at: now };
+    if (!o.cb) patch.claimed_by = ctx.user.email;
+    obsWrite_(o, patch);
+    o.cs = 'RESOLVED'; o.ra = now; o.sm = sm; if (!o.cb) o.cb = ctx.user.email;
+    sessBump_(st);
+  }
+  return { rev: st.rev };
+});
+
+function sessRowPatch_(st, patch) {
+  var t = tbl_('Sessions');
+  var row = findRow_(t, function (r) { return r.session_id === st.sess.session_id; });
+  if (!row) throw err_('NOT_FOUND', '수업 세션을 찾을 수 없습니다.');
+  patch.updated_at = nowIso_();
+  updRow_('Sessions', row, patch);
+}
+
+def_('session.setPhase', { roles: ['SUPER', 'TEACHER'], lock: true }, function (ctx) {
+  var st = sessLoad_(ctx.payload.session_id);
+  classPerm_(ctx.user, st.sess.class_id);
+  var keys = st.sess.phases.map(function (x) { return x.key; });
+  var ph = oneOf_(ctx.payload.phase, keys, '수업 구간');
+  if (st.sess.status !== 'LIVE') throw err_('INVALID', '끝난 수업입니다.');
+  if (st.sess.current_phase !== ph) {
+    st.sess.phase_log.push({ p: ph, at: nowIso_() });
+    st.sess.current_phase = ph;
+    sessRowPatch_(st, { current_phase: ph, phase_log_json: JSON.stringify(st.sess.phase_log) });
+    sessBump_(st);
+  }
+  return { rev: st.rev, session: sessOut_(st) };
+});
+
+def_('session.end', { roles: ['SUPER', 'TEACHER'], lock: true }, function (ctx) {
+  var st = sessLoad_(ctx.payload.session_id);
+  classPerm_(ctx.user, st.sess.class_id);
+  if (st.sess.status !== 'ENDED') {
+    st.sess.status = 'ENDED';
+    st.sess.ended_at = nowIso_();
+    sessRowPatch_(st, { status: 'ENDED', ended_at: st.sess.ended_at });
+    sessBump_(st);
+    audit_(ctx.user.email, 'session.end', st.sess.session_id, 'obs=' + st.obs.filter(function (o) { return !o.v; }).length);
+  }
+  return { rev: st.rev, session: sessOut_(st) };
+});
+
+/** 3분 마무리: 교사별 '다음 지원 1가지' 기록(Comments, REFLECTION) */
+def_('reflect.save', { roles: ['SUPER', 'TEACHER'], lock: true }, function (ctx) {
+  var st = sessLoad_(ctx.payload.session_id);
+  classPerm_(ctx.user, st.sess.class_id);
+  var body = req_(ctx.payload.body, 500, '다음 지원');
+  addRows_('Comments', [{ comment_id: newId_('CM'), class_id: st.sess.class_id, obs_id: '', session_id: st.sess.session_id, kind: 'REFLECTION',
+    author_email: ctx.user.email, body: body, done: '', voided: '', created_at: nowIso_() }]);
+  return { ok: true };
+});
+
+def_('reflect.list', { roles: ['SUPER', 'TEACHER'] }, function (ctx) {
+  var st = sessLoad_(ctx.payload.session_id);
+  classPerm_(ctx.user, st.sess.class_id);
+  var rm = roleMap_(st.sess.class_id);
+  return tbl_('Comments').rows.filter(function (c) { return c.session_id === st.sess.session_id && c.kind === 'REFLECTION' && c.voided !== 'TRUE'; })
+    .map(function (c) { var e = c.author_email.toLowerCase(); return { body: c.body, role: rm[e] || '교사', mine: e === ctx.user.email, at: c.created_at }; });
+});
+
+// ============================================================ [ITEMS]
+
+var ITEM_TYPES = ['CHOICE', 'TEXT', 'NUMERIC', 'ESSAY'];
+var ITEM_STATUS = ['DRAFT', 'PUBLISHED', 'ARCHIVED'];
+var TYPE_KO = { '객관식': 'CHOICE', '단답': 'TEXT', '단답형': 'TEXT', '수치': 'NUMERIC', '수치단답': 'NUMERIC', '수치 단답': 'NUMERIC', '서술': 'ESSAY', '서술형': 'ESSAY' };
+
+function gcd_(a, b) { a = Math.abs(a); b = Math.abs(b); while (b) { var t = b; b = a % b; a = t; } return a || 1; }
+/** 유리수 읽기: 정수, 소수, 분수(a/b), 대분수 없음. 유니코드 빼기(−)·괄호 허용. 실패하면 null */
+function parseRational_(s) {
+  s = String(s === undefined || s === null ? '' : s).replace(/[−–—]/g, '-').replace(/\s+/g, '');
+  var m = /^\(?([+-]?)\(?(\d+)\)?\)?$/.exec(s);
+  if (m) return { n: (m[1] === '-' ? -1 : 1) * Number(m[2]), d: 1 };
+  m = /^([+-]?)(\d*)\.(\d{1,9})$/.exec(s);
+  if (m) {
+    var d = Math.pow(10, m[3].length), n = Number(m[2] || '0') * d + Number(m[3]);
+    var g = gcd_(n, d);
+    return { n: (m[1] === '-' ? -1 : 1) * n / g, d: d / g };
+  }
+  m = /^\(?([+-]?)(\d+)\/([+-]?)(\d+)\)?$/.exec(s);
+  if (m && Number(m[4]) !== 0) {
+    var sign = (m[1] === '-' ? -1 : 1) * (m[3] === '-' ? -1 : 1);
+    var g2 = gcd_(Number(m[2]), Number(m[4]));
+    return { n: sign * Number(m[2]) / g2, d: Number(m[4]) / g2 };
+  }
+  return null;
+}
+
+function latestItems_() {
+  var best = {};
+  tbl_('Items').rows.forEach(function (r) {
+    if (!r.item_id) return;
+    var b = best[r.item_id];
+    if (!b || Number(r.version) > Number(b.version)) best[r.item_id] = r;
+  });
+  return best;
+}
+
+function itemView_(r, sm, names) {
+  var s = sm[r.subject_id];
+  return {
+    item_id: r.item_id, version: Number(r.version) || 1, subject_id: r.subject_id, subject_name: s ? s.name : '', unit: r.unit, prereq: r.prereq,
+    stage: r.stage, difficulty: Number(r.difficulty) || 1, type: r.type, stem: r.stem, alt_text: r.alt_text,
+    choices: parseJson_(r.choices_json, []), answer: r.answer, require_reduced: r.require_reduced === 'Y',
+    hints: parseJson_(r.hints_json, []), explanation: r.explanation, source: r.source, status: r.status || 'DRAFT',
+    author: names[String(r.author || '').toLowerCase()] || '', mine: false, created_at: r.created_at
+  };
+}
+
+/** 문항 입력 검사 → 시트 행 값 */
+function validateItem_(p, sm) {
+  var subjectId = req_(p.subject_id, 40, '과목');
+  var subj = sm[subjectId];
+  if (!subj) throw err_('INVALID', '과목을 찾을 수 없습니다.');
+  var type = TYPE_KO[str_(p.type, 10)] || str_(p.type, 10);
+  if (ITEM_TYPES.indexOf(type) < 0) throw err_('INVALID', '문항 유형을 골라 주세요(객관식/단답/수치/서술).');
+  var stem = req_(p.stem, 5000, '문항 본문');
+  var stage = str_(p.stage, 30, '단계');
+  var stages = String(subj.stage_labels || '').split('|');
+  if (stage && stages.indexOf(stage) < 0) throw err_('INVALID', '단계는 ' + stages.join(' / ') + ' 중 하나여야 합니다.');
+  var diff = intOr_(p.difficulty, 1, 1, 3);
+  var choices = [];
+  var answer = str_(p.answer, 500, '정답');
+  if (type === 'CHOICE') {
+    choices = (Array.isArray(p.choices) ? p.choices : []).map(function (c) { return str_(c, 500, '보기'); });
+    while (choices.length && !choices[choices.length - 1]) choices.pop();
+    if (choices.length < 2 || choices.length > 6 || choices.some(function (c) { return !c; })) throw err_('INVALID', '객관식 보기는 2~6개를 빈칸 없이 입력해 주세요.');
+    var k = intOr_(answer.replace(/[^\d]/g, ''), 0, 0, 6);
+    if (k < 1 || k > choices.length) throw err_('INVALID', '객관식 정답은 보기 번호(1~' + choices.length + ')로 입력해 주세요.');
+    answer = String(k);
+  } else if (type === 'TEXT') {
+    if (!answer) throw err_('INVALID', '단답 정답을 입력해 주세요. 여러 개는 | 로 구분합니다.');
+  } else if (type === 'NUMERIC') {
+    var alts = answer.split('|').map(function (a) { return a.trim(); }).filter(String);
+    if (!alts.length) throw err_('INVALID', '수치 정답을 입력해 주세요. 예) -1/2, 0.5, 3');
+    alts.forEach(function (a) { if (!parseRational_(a)) throw err_('INVALID', '수치 정답을 읽을 수 없습니다: ' + a + ' (정수·소수·분수만)'); });
+  }
+  var hints = (Array.isArray(p.hints) ? p.hints : []).map(function (h) { return str_(h, 1000, '힌트'); }).filter(String).slice(0, 2);
+  return {
+    subject_id: subjectId, unit: str_(p.unit, 60, '단원'), prereq: str_(p.prereq, 60, '선수 개념'), stage: stage, difficulty: String(diff), type: type,
+    stem: stem, image_file_id: '', alt_text: str_(p.alt_text, 300, '대체 텍스트'), choices_json: JSON.stringify(choices), answer: answer,
+    require_reduced: type === 'NUMERIC' && (p.require_reduced === true || p.require_reduced === 'Y') ? 'Y' : 'N',
+    hints_json: JSON.stringify(hints), explanation: str_(p.explanation, 3000, '해설'), twin_json: '', source: str_(p.source, 200, '출처'),
+    status: ITEM_STATUS.indexOf(p.status) >= 0 ? p.status : 'DRAFT'
+  };
+}
+
+function nameMap_() { var m = {}; tbl_('Accounts').rows.forEach(function (a) { m[a.email.toLowerCase()] = a.name; }); return m; }
+
+def_('items.list', { roles: ['SUPER', 'TEACHER'] }, function (ctx) {
+  var sm = subjectsMap_(), names = nameMap_(), best = latestItems_();
+  return Object.keys(best).map(function (id) {
+    var v = itemView_(best[id], sm, names);
+    v.mine = String(best[id].author || '').toLowerCase() === ctx.user.email;
+    return v;
+  }).sort(function (a, b) { return a.created_at < b.created_at ? 1 : -1; });
+});
+
+def_('item.history', { roles: ['SUPER', 'TEACHER'] }, function (ctx) {
+  var id = req_(ctx.payload.item_id, 40, '문항');
+  var sm = subjectsMap_(), names = nameMap_();
+  return tbl_('Items').rows.filter(function (r) { return r.item_id === id; })
+    .map(function (r) { return itemView_(r, sm, names); }).sort(function (a, b) { return b.version - a.version; });
+});
+
+/** 저장: 새 문항은 1판, 고치면 새 판을 덧붙여 과거 풀이 기록과의 연결을 지킨다 */
+def_('item.save', { roles: ['SUPER', 'TEACHER'], lock: true }, function (ctx) {
+  var p = ctx.payload, sm = subjectsMap_();
+  var obj = validateItem_(p, sm);
+  var version = 1, id = str_(p.item_id, 40);
+  if (id) {
+    var prev = latestItems_()[id];
+    if (!prev) throw err_('NOT_FOUND', '문항을 찾을 수 없습니다.');
+    version = Number(prev.version) + 1;
+    if (p.status === undefined) obj.status = prev.status || 'DRAFT';
+  } else id = newId_('I');
+  obj.item_id = id; obj.version = String(version); obj.author = ctx.user.email; obj.created_at = nowIso_();
+  addRows_('Items', [obj]);
+  audit_(ctx.user.email, 'item.save', id + 'v' + version, obj.status);
+  var v = itemView_(obj, sm, nameMap_()); v.mine = true;
+  return v;
+});
+
+def_('item.status', { roles: ['SUPER', 'TEACHER'], lock: true }, function (ctx) {
+  var id = req_(ctx.payload.item_id, 40, '문항');
+  var status = oneOf_(ctx.payload.status, ITEM_STATUS, '상태');
+  var row = latestItems_()[id];
+  if (!row) throw err_('NOT_FOUND', '문항을 찾을 수 없습니다.');
+  updRow_('Items', row, { status: status });
+  audit_(ctx.user.email, 'item.status', id, status);
+  return { item_id: id, status: status };
+});
+
+/** CSV 일괄 등록: rows의 subject는 과목 이름 또는 ID */
+def_('items.import', { roles: ['SUPER', 'TEACHER'], lock: true }, function (ctx) {
+  var rows = ctx.payload.rows;
+  if (!Array.isArray(rows) || !rows.length) throw err_('INVALID', '등록할 문항이 없습니다.');
+  if (rows.length > 300) throw err_('INVALID', '한 번에 300문항까지 등록할 수 있습니다.');
+  var sm = subjectsMap_(), byName = {};
+  Object.keys(sm).forEach(function (k) { byName[sm[k].name] = k; });
+  var add = [], results = [], now = nowIso_();
+  rows.forEach(function (r, i) {
+    r = r || {};
+    var line = r._line || i + 1;
+    try {
+      var sid = sm[r.subject] ? r.subject : byName[str_(r.subject, 30)];
+      if (!sid) throw err_('INVALID', '과목 ‘' + str_(r.subject, 30) + '’을 찾을 수 없습니다');
+      var obj = validateItem_({ subject_id: sid, unit: r.unit, prereq: r.prereq, stage: r.stage, difficulty: r.difficulty, type: r.type, stem: r.stem,
+        choices: r.choices, answer: r.answer, hints: r.hints, explanation: r.explanation, source: r.source, require_reduced: r.require_reduced, status: 'DRAFT' }, sm);
+      obj.item_id = newId_('I'); obj.version = '1'; obj.author = ctx.user.email; obj.created_at = now;
+      add.push(obj);
+      results.push({ line: line, ok: true, item_id: obj.item_id });
+    } catch (e) {
+      results.push({ line: line, ok: false, note: e.userMessage || String(e.message) });
+    }
+  });
+  addRows_('Items', add);
+  audit_(ctx.user.email, 'items.import', '', 'added=' + add.length);
+  return { added: add.length, failed: results.length - add.length, results: results };
 });
 
 // ============================================================ [HOME]
@@ -1203,6 +1758,7 @@ def_('clearDemo', { roles: SUPER, lock: true }, function (ctx) {
   ['Activities', 'Attempts', 'Sessions', 'Observations', 'Comments', 'Notices'].forEach(function (name) {
     n += keepRows_(name, function (r) { return !isDemoClass(r.class_id); });
   });
+  CacheService.getScriptCache().remove('obsgen');   // 관찰 위치가 바뀌었으므로 세션 캐시 전체 무효화
   for (var i = 1; i <= 30; i++) dropAcctCache_('student' + (i < 10 ? '0' : '') + i + DEMO_DOMAIN);
   dropAcctCache_('teacher1' + DEMO_DOMAIN); dropAcctCache_('teacher2' + DEMO_DOMAIN);
   audit_(ctx.user.email, 'clearDemo', DEMO_CLASS, 'rows=' + n);

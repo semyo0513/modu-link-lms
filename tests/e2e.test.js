@@ -37,7 +37,9 @@ async function wire(page, env, stats) {
       return r.fulfill({ contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: env.ctx.doGet({}).getContent() });
     }
     assert.match(req.headers()['content-type'], /^text\/plain/, '단순 요청(text/plain)이어야 함');
+    if (stats.offline) return r.abort('internetdisconnected');
     const out = env.ctx.doPost({ postData: { contents: req.postData() } });
+    if (stats.dropNext > 0) { stats.dropNext--; stats.dropped = (stats.dropped || 0) + 1; return r.abort('connectionreset'); }   // 서버는 처리했지만 응답이 사라진 경우
     r.fulfill({ contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: out.getContent() });
   });
   page.on('dialog', (d) => { stats.dialogs++; d.dismiss(); });
@@ -149,10 +151,11 @@ test('화면 흐름: 슈퍼관리자 → 예시 데이터 → 명단(보호 모�
     await noHScroll(page2);
     await shot(page2, '06-mobile-roster');
     assert.ok(await page2.locator('.bottomnav').isVisible(), '휴대폰은 하단 메뉴');
-    // 관리 메뉴 없음, 관리 주소 직접 접근도 차단
-    assert.equal(await page2.locator('.bottomnav').getByText('관리').count(), 0);
+    // 교사의 관리 메뉴는 '문항'만. 사용자 관리 주소로 직접 와도 문항 탭으로 보냄
     await page2.goto(base + '#/admin/users');
-    await page2.getByText('이 화면을 볼 권한이 없습니다').waitFor();
+    await page2.waitForURL(/#\/admin\/items$/);
+    assert.deepEqual(await page2.locator('.tabs .tab').allInnerTexts(), ['문항']);
+    assert.equal(await page2.getByText('승인 대기').count(), 0);
 
     // 7) 사용자 관리: 명단 붙여넣기 → 임시 비밀번호
     await page.goto(base + '#/admin/classes');
@@ -354,6 +357,266 @@ test('좌석 편집: 끌어 놓기·눌러서 바꾸기·통로·크기·저장 
     await shot(m, '10-seat-editor-mobile');
     void mcode;
     assert.deepEqual(stats.errors, [], '콘솔 오류 없음');
+  } finally {
+    await browser.close();
+    srv.close();
+  }
+});
+
+async function loginAs(page, base, email, temp, pw) {
+  await page.goto(base + '#/login');
+  await page.getByLabel('이메일').fill(email);
+  await page.getByLabel('비밀번호').fill(temp);
+  await page.getByRole('button', { name: '로그인' }).click();
+  await page.getByLabel('새 비밀번호', { exact: true }).fill(pw);
+  await page.getByLabel('새 비밀번호 확인').fill(pw);
+  await page.getByRole('button', { name: '비밀번호 저장' }).click();
+  await page.getByRole('heading', { name: '담당 학급' }).waitFor();
+}
+const liveObs = (env) => env.sheetRows('Observations').filter((o) => o.voided !== 'TRUE');
+
+test('수업 콕핏: 두 교사 동시 기록·분담·되돌리기·오프라인 재전송·구간·3분 마무리', { timeout: 180000 }, async () => {
+  const env = createEnv();
+  env.ctx.setup();
+  const owner = env.sheetRows('Accounts')[0];
+  const tok = (() => { const r = env.call('login', { email: owner.email, password: owner.temp_pw }).data; return env.call('setPassword', { newPassword: 'SuperPass#2026' }, r.token).data.token; })();
+  const demo = env.call('seedDemo', {}, tok).data;
+  const t1 = demo.credentials.find((c) => c.email === 'teacher1@demo.link');
+  const t2 = demo.credentials.find((c) => c.email === 'teacher2@demo.link');
+  const srv = await serve();
+  const base = `http://127.0.0.1:${srv.address().port}/`;
+  const browser = await chromium.launch();
+  const stats = { requests: 0, dialogs: 0, errors: [] };
+  const stats2 = { requests: 0, dialogs: 0, errors: [] };
+  try {
+    // 교사1: PC
+    const ctx1 = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: 'ko-KR', timezoneId: 'Asia/Seoul' });
+    const page = await ctx1.newPage();
+    await wire(page, env, stats);
+    await loginAs(page, base, t1.email, t1.temp_pw, 'teacher-pass-1');
+    await page.getByRole('link', { name: /\[예시\] 1학년 1반 수학/ }).click();
+    await page.getByRole('link', { name: '수업 시작' }).click();
+    await page.getByText('수업을 시작했습니다').waitFor();
+    assert.equal(await page.locator('.ck-grid .ck-seat').count(), 30, '학생 30명 좌석');
+    await page.locator('.ck-counts').getByText('미관찰').waitFor();
+    assert.match(await page.locator('.ck-counts').innerText(), /미관찰\s*30/);
+    let body = await page.locator('body').innerText();
+    assert.ok(!body.includes('예시학생'), '콕핏 보호 모드에서 실명 없음');
+    const seats = page.locator('.ck-grid .ck-seat');
+    const code = async (i) => (await seats.nth(i).locator('.ck-seat-main').getAttribute('data-code'));
+    const c0 = await code(0), c1 = await code(1), c2 = await code(2), c3 = await code(3), c4 = await code(4);
+    const qbtn = (c, sig) => page.locator('.ck-seat-main[data-code="' + c + '"]').locator('xpath=..').getByRole('button', { name: c + ' ' + sig, exact: true });
+
+    // 1터치 기록(PC): 빨강 → 바로 화면 반영 + 되돌리기 막대
+    const t0 = Date.now();
+    await qbtn(c0, '지원').click();
+    await page.locator('.ck-seat.sig-R').first().waitFor();
+    assert.ok(Date.now() - t0 < 1500, '화면 반영이 즉시');
+    await page.locator('.undo-bar').waitFor();
+    await page.locator('[data-testid="sync"][data-state="ok"]').waitFor();
+    await page.waitForFunction(() => !JSON.parse(localStorage.getItem(Object.keys(localStorage).find((k) => k.startsWith('link.outbox.')) || '"[]"') || '[]').length);
+    assert.equal(liveObs(env).length, 1, '기록 1건 저장');
+    assert.equal(liveObs(env)[0].signal, 'R');
+    assert.equal(liveObs(env)[0].case_status, 'OPEN');
+    await shot(page, '10-cockpit-pc');
+
+    // 교사2: 휴대폰 — 진행 중 수업에 참여
+    const ctx2 = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: 'ko-KR', timezoneId: 'Asia/Seoul' });
+    const m = await ctx2.newPage();
+    await wire(m, env, stats2);
+    await loginAs(m, base, t2.email, t2.temp_pw, 'teacher-pass-2');
+    await m.getByRole('navigation', { name: '주 메뉴' }).last().getByRole('link', { name: '수업' }).click();
+    await m.getByText('진행 중').waitFor();
+    await m.getByRole('link', { name: /참여하기/ }).click();
+    await m.locator('.ck-seat.sig-R').waitFor();
+    assert.equal(env.sheetRows('Sessions').length, 1, '같은 세션에 참여(세션 1개)');
+    assert.equal(await m.locator('.ck-quick').first().isVisible(), false, '휴대폰에서는 좌석을 눌러 시트로');
+    await noHScroll(m);
+    const gw = await m.locator('.ck-grid').first().evaluate((el) => [el.scrollWidth, el.parentElement.clientWidth]);
+    assert.ok(gw[0] <= gw[1] + 1, '휴대폰에서 6열 좌석이 가로 스크롤 없이 들어감: ' + gw);
+    const sb = await m.locator('.ck-seat-main').first().boundingBox();
+    assert.ok(sb.height >= 56, '좌석 누르기 영역 높이 56px 이상');
+    await shot(m, '11-cockpit-mobile');
+    await m.setViewportSize({ width: 360, height: 780 });
+    await noHScroll(m);
+    const gw2 = await m.locator('.ck-grid').first().evaluate((el) => [el.scrollWidth, el.parentElement.clientWidth]);
+    assert.ok(gw2[0] <= gw2[1] + 1, '360px에서도 좌석이 들어감: ' + gw2);
+    await shot(m, '11b-cockpit-360');
+    await m.setViewportSize({ width: 390, height: 844 });
+
+    // 분담: 교사2가 '내가 갈게' → 교사1 화면에 '협력교사 가는 중'(5초 갱신)
+    await m.locator('#radar').getByRole('button', { name: '내가 갈게' }).click();
+    await m.getByText('지원하러 간다고 알렸습니다').waitFor();
+    await page.locator('#radar').getByText('협력교사 가는 중').waitFor({ timeout: 12000 });
+    assert.equal(env.sheetRows('Observations')[0].case_status, 'CLAIMED');
+
+    // 휴대폰: 좌석 누르기 → 큰 단추(56px 이상) → 노랑 → 태그 → 저장
+    await m.locator('.ck-seat-main[data-code="' + c1 + '"]').tap();
+    const big = m.getByRole('button', { name: /확인 확인 필요/ });
+    await big.waitFor();
+    const bb = await big.boundingBox();
+    assert.ok(bb.height >= 56 && bb.width >= 56, '큰 단추 56px 이상');
+    await shot(m, '12-sheet-mobile');
+    await big.tap();
+    await m.getByRole('heading', { name: '태그 · 확인' }).waitFor();
+    await m.locator('.tag-chip').first().tap();
+    const tagName = (await m.locator('.tag-chip').first().innerText()).trim();
+    await m.getByRole('button', { name: '저장', exact: true }).tap();
+    await m.locator('.ck-seat-main[data-code="' + c1 + '"] .sig-Y').waitFor();
+    await m.waitForFunction(() => { const k = Object.keys(localStorage).find((x) => x.startsWith('link.outbox.')); return !k || JSON.parse(localStorage.getItem(k)).length === 0; });
+    const yo = liveObs(env).filter((o) => o.student_code === c1);
+    assert.equal(yo.length, 1, '노랑 1건(태그 수정은 같은 기록)');
+    assert.equal(yo[0].signal, 'Y');
+    assert.ok(yo[0].tags.includes(tagName), '태그 저장');
+    assert.equal(yo[0].author_role, '협력교사');
+
+    // 되돌리기(5초 안)
+    await qbtn(c2, '이해').click();
+    await page.locator('.undo-bar').getByRole('button', { name: '되돌리기' }).click();
+    await page.getByText('기록을 취소했습니다').waitFor();
+    await page.waitForFunction(() => { const k = Object.keys(localStorage).find((x) => x.startsWith('link.outbox.')); return !k || JSON.parse(localStorage.getItem(k)).length === 0; });
+    assert.equal(liveObs(env).filter((o) => o.student_code === c2).length, 0, '되돌린 기록은 남지 않음');
+
+    // 오프라인: 기기에 저장 → 아이콘 '연결 끊김/보낼 기록' → 연결 후 즉시 동기화
+    stats.offline = true;
+    await qbtn(c3, '이해').click();
+    await page.locator('.ck-seat-main[data-code="' + c3 + '"] .sig-G').waitFor();
+    await page.locator('[data-testid="sync"][data-state="off"], [data-testid="sync"][data-state="pending"]').waitFor();
+    assert.equal(await page.locator('[data-testid="sync"] .sync-count').innerText(), '1');
+    await shot(page, '13-offline');
+    assert.equal(liveObs(env).filter((o) => o.student_code === c3).length, 0);
+    stats.offline = false;
+    // 응답 유실: 서버는 저장했는데 응답이 사라짐 → 재전송해도 1건(client_event_id)
+    stats.dropNext = 1;
+    await page.locator('[data-testid="sync"]').click();
+    await page.waitForFunction(() => { const k = Object.keys(localStorage).find((x) => x.startsWith('link.outbox.')); return !k || JSON.parse(localStorage.getItem(k)).length === 0; }, null, { timeout: 20000 });
+    assert.ok(stats.dropped >= 1, '응답 유실을 실제로 겪음');
+    assert.equal(liveObs(env).filter((o) => o.student_code === c3).length, 1, '재전송해도 중복 0');
+    await page.locator('[data-testid="sync"][data-state="ok"]').waitFor();
+
+    // 구간 이동 → 교사2 화면에도 반영
+    await page.getByRole('button', { name: /다음: 개념/ }).click();
+    await page.locator('.phase.current').getByText('개념').waitFor();
+    await m.locator('.phase.current').getByText('개념').waitFor({ timeout: 12000 });
+
+    // 지원 완료(교사2)
+    await m.locator('#radar').getByRole('button', { name: '지원 완료' }).waitFor({ timeout: 12000 });
+    await m.locator('#radar').getByRole('button', { name: '지원 완료' }).click();
+    await m.getByRole('radio', { name: '힌트 제공' }).click();
+    await m.getByRole('button', { name: '완료', exact: true }).click();
+    await m.getByText('지원 완료로 기록했습니다').waitFor();
+    assert.equal(env.sheetRows('Observations')[0].case_status, 'RESOLVED');
+    assert.equal(env.sheetRows('Observations')[0].support_method, '힌트 제공');
+
+    // 3분 마무리 → 다음 지원 1가지 → 수업 종료
+    await qbtn(c4, '확인').click();
+    await page.locator('.undo-bar').waitFor();
+    await page.getByRole('button', { name: '3분 마무리' }).first().click();
+    await page.getByRole('heading', { name: '3분 마무리' }).waitFor();
+    assert.match(await page.locator('.modal .stat-row').innerText(), /26\s*○ 미관찰/);
+    await page.getByLabel('다음 지원 1가지').fill(c1 + ' 분수 크기 비교 — 다음 시간 도입 1:1');
+    await shot(page, '14-wrap');
+    await page.getByRole('button', { name: '수업 종료' }).click();
+    await page.getByRole('button', { name: '종료', exact: true }).click();
+    await page.getByText('수업을 종료했습니다').waitFor();
+    await page.getByText('좌석 · 학생 30명').waitFor();
+    assert.equal(env.sheetRows('Sessions')[0].status, 'ENDED');
+    assert.ok(env.sheetRows('Comments').some((c) => c.kind === 'REFLECTION' && c.body.includes('분수 크기 비교')));
+    await m.getByText('수업이 종료되었습니다').waitFor({ timeout: 12000 });
+
+    body = await page.locator('body').innerText() + await m.locator('body').innerText();
+    assert.ok(!/기간\s*제/.test(body), '금지 용어 0');
+    const bad = (e) => !/ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_RESET|Failed to load resource/.test(e);
+    assert.deepEqual(stats.errors.filter(bad), []);
+    assert.deepEqual(stats2.errors.filter(bad), []);
+  } finally {
+    await browser.close();
+    srv.close();
+  }
+});
+
+test('문항은행: 교사 관리 탭 → 4유형 입력·검사·새 판·이력·공개·CSV', { timeout: 120000 }, async () => {
+  const env = createEnv();
+  env.ctx.setup();
+  const owner = env.sheetRows('Accounts')[0];
+  const tok = (() => { const r = env.call('login', { email: owner.email, password: owner.temp_pw }).data; return env.call('setPassword', { newPassword: 'SuperPass#2026' }, r.token).data.token; })();
+  const demo = env.call('seedDemo', {}, tok).data;
+  const t1 = demo.credentials.find((c) => c.email === 'teacher1@demo.link');
+  const srv = await serve();
+  const base = `http://127.0.0.1:${srv.address().port}/`;
+  const browser = await chromium.launch();
+  const stats = { requests: 0, dialogs: 0, errors: [] };
+  try {
+    const page = await (await browser.newContext({ viewport: { width: 1280, height: 900 }, acceptDownloads: true })).newPage();
+    await wire(page, env, stats);
+    await loginAs(page, base, t1.email, t1.temp_pw, 'teacher-pass-1');
+    await page.getByRole('navigation', { name: '주 메뉴' }).first().getByRole('link', { name: '관리' }).click();
+    await page.getByRole('heading', { name: '관리' }).waitFor();
+    const tabs = await page.locator('.tabs .tab').allInnerTexts();
+    assert.deepEqual(tabs, ['문항'], '교사는 문항 탭만');
+    await page.getByText('아직 문항이 없습니다').waitFor();
+
+    // 객관식
+    await page.getByRole('button', { name: '새 문항' }).click();
+    await page.getByLabel('단원').fill('분수');
+    await page.getByLabel('문항', { exact: true }).fill('1/2과 크기가 같은 분수는?');
+    for (const [i, v] of ['1/3', '2/4', '2/3', '3/4'].entries()) await page.getByLabel('보기 ' + (i + 1), { exact: true }).fill(v);
+    await page.getByLabel('2번을 정답으로').check();
+    await page.locator('.item-preview').getByText('2/4').waitFor();
+    await shot(page, '15-item-editor');
+    await page.getByRole('button', { name: '저장하고 공개' }).click();
+    await page.getByText('문항을 저장했습니다').waitFor();
+    const card = page.locator('.item-card').first();
+    await card.getByText('공개').first().waitFor();
+    assert.match(await card.locator('li.answer').innerText(), /2\/4/);
+
+    // 수치: 잘못된 정답은 저장 전 거부, 올바르면 저장
+    await page.getByRole('button', { name: '새 문항' }).click();
+    await page.getByRole('button', { name: '수치' }).click();
+    await page.getByLabel('문항', { exact: true }).fill('-1과 0의 한가운데 수는?');
+    await page.getByLabel('수치 정답').fill('-1/2 | 반');
+    await page.getByText('읽을 수 없는 값: 반').waitFor();
+    await page.getByRole('button', { name: '초안 저장' }).click();
+    await page.getByText('수치 정답을 확인해 주세요.').waitFor();
+    await page.getByLabel('수치 정답').fill('−1/2 | -0.5');
+    await page.getByRole('button', { name: '초안 저장' }).click();
+    await page.getByText('문항을 저장했습니다').waitFor();
+    assert.equal(env.sheetRows('Items').length, 2);
+    assert.equal(env.sheetRows('Items').find((r) => r.type === 'NUMERIC').answer, '−1/2 | -0.5');
+
+    // 고치기 → 새 판 → 이력
+    await page.locator('.item-card', { hasText: '1/2과 크기가' }).getByRole('button', { name: '편집' }).click();
+    await page.getByLabel('문항', { exact: true }).fill('1/2과 크기가 같은 분수를 고르세요.');
+    await page.getByRole('button', { name: '저장(공개 유지)' }).click();
+    await page.getByText('새 판(v2)으로 저장했습니다').waitFor();
+    await page.locator('.item-card', { hasText: '고르세요' }).getByRole('button', { name: '이력' }).click();
+    await page.locator('.history-row').nth(1).waitFor();
+    assert.equal(await page.locator('.history-row').count(), 2);
+    await page.keyboard.press('Escape');
+
+    // CSV 올리기(EUC-KR 아님 — UTF-8, 한 줄은 오류)
+    const csv = '\ufeff과목,단원,선수개념,단계,난이도,유형,문항,보기1,보기2,보기3,보기4,보기5,정답,힌트1,힌트2,해설,출처\n'
+      + '# 안내 줄,,,,,,,,,,,,,,,,\n'
+      + '수학,분수,크기,초3~4,1,단답,분모가 같은 분수의 크기는 무엇으로 비교하나요?,,,,,,분자|분자의 크기,,,,자체\n'
+      + '수학,유리수,수직선,중등,2,수치,"3/4를 소수로 쓰면?",,,,,,0.75,,,,\n'
+      + '수학,분수,,,9,객관식,잘못된 줄,하나,,,,,3,,,,\n';
+    await page.locator('#items-file').setInputFiles({ name: 'items.csv', mimeType: 'text/csv', buffer: Buffer.from(csv, 'utf8') });
+    await page.getByRole('heading', { name: '문항 CSV 미리보기' }).waitFor();
+    await page.getByText('확인 필요 1줄').waitFor();
+    await page.getByRole('button', { name: '등록', exact: true }).click();
+    await page.getByText('2문항을 초안으로 등록했습니다').waitFor();
+    await page.getByText(/문항 4개/).waitFor();
+    // 양식 내려받기
+    const [dl] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: '양식' }).click()]);
+    assert.equal(dl.suggestedFilename(), 'item_bank_template.csv');
+
+    // 휴대폰 너비에서 정렬
+    await page.setViewportSize({ width: 360, height: 780 });
+    await noHScroll(page);
+    await shot(page, '16-items-mobile');
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await shot(page, '17-items-pc');
+    assert.deepEqual(stats.errors, []);
   } finally {
     await browser.close();
     srv.close();

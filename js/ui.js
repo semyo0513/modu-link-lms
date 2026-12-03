@@ -51,6 +51,16 @@ const ICONS = {
   download: 'M12 4v11M7 10l5 5 5-5M5 20h14',
   upload: 'M12 20V9M7 14l5-5 5 5M5 4h14',
   grid: 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z',
+  sync: 'M4 12a8 8 0 0 1 14-5.3L20 9M20 4v5h-5M20 12a8 8 0 0 1-14 5.3L4 15M4 20v-5h5',
+  cloudoff: 'M3 3l18 18M7 18h10.5a3.5 3.5 0 0 0 1.6-6.6M15.4 7.3A6 6 0 0 0 6.1 10 4 4 0 0 0 7 18',
+  clock: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 7v5l3 2',
+  next: 'M5 5l7 7-7 7M13 5l7 7-7 7',
+  flag: 'M5 21V4h11l-1.5 4L16 12H5',
+  edit: 'M4 20h4L19 9l-4-4L4 16zM14 6l4 4',
+  history: 'M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 2',
+  search: 'M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM20 20l-4-4',
+  trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13',
+  undo: 'M9 14 4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3',
   link: 'M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1'
 };
 
@@ -184,4 +194,42 @@ export async function copyText(text) {
     try { document.execCommand('copy'); toast('복사했습니다'); } catch { toast('복사하지 못했습니다. 직접 선택해 주세요.', 'error'); }
     ta.remove();
   }
+}
+
+/**
+ * 닫히지 않는 대화 상자: 버튼의 onClick(close)이 끝나야 닫는다(검사 실패 시 그대로 둠).
+ * actions: [{ label, primary, danger, onClick: async (close) => {} }]  (onClick 없으면 그냥 닫기)
+ */
+export function dialog({ title, body, actions = [], wide = false, sheet = false, onClose }) {
+  const prev = document.activeElement;
+  let done = false;
+  const close = () => { if (done) return; done = true; overlay.remove(); document.removeEventListener('keydown', onKey); if (prev && prev.focus && document.contains(prev)) prev.focus(); if (onClose) onClose(); };
+  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  const tid = 'dlg' + Math.random().toString(36).slice(2, 7);
+  const foot = h('div', { class: 'modal-actions' }, actions.map((a) => {
+    const b = h('button', { class: 'btn' + (a.primary ? ' primary' : '') + (a.danger ? ' danger' : ''), type: 'button' }, a.icon ? icon(a.icon, 18) : null, a.label);
+    b.onclick = () => (a.onClick ? busy(b, () => a.onClick(close)) : close());
+    return b;
+  }));
+  const dlg = h('div', { class: 'modal' + (wide ? ' wide' : '') + (sheet ? ' sheet' : ''), role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': tid },
+    h('div', { class: 'modal-head' }, h('h2', { id: tid, text: title }),
+      h('button', { class: 'icon-btn', type: 'button', 'aria-label': '닫기', onclick: close }, icon('x', 20))),
+    h('div', { class: 'modal-body' }, body),
+    actions.length ? foot : null);
+  const overlay = h('div', { class: 'overlay', onclick: (e) => { if (e.target === overlay) close(); } }, dlg);
+  document.body.appendChild(overlay);
+  document.addEventListener('keydown', onKey);
+  const f = dlg.querySelector('.modal-body input, .modal-body select, .modal-body textarea, .modal-body button') || dlg.querySelector('.icon-btn');
+  if (f) f.focus({ preventScroll: true });
+  return { close, el: dlg, setTitle: (t) => { dlg.querySelector('#' + tid).textContent = t; } };
+}
+
+/** 상대 시각: 방금 / n분 전 */
+export function ago(ms) {
+  if (!ms) return '';
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 10) return '방금';
+  if (s < 60) return s + '초 전';
+  if (s < 3600) return Math.floor(s / 60) + '분 전';
+  return Math.floor(s / 3600) + '시간 전';
 }

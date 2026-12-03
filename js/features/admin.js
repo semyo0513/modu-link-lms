@@ -6,21 +6,26 @@ import { h, icon, mount, loading, empty, errorBox, field, select, busy, toast, m
   badge, roleKo, statusKo, fmtTime, nameEl, maskEmail, copyText } from '../ui.js';
 import { checkPanel } from './check.js';
 import { rosterTools } from './roster-io.js';
+import { itemsTab } from './items.js';
+import { setRefresher } from '../sync.js';
 
 const TABS = [
-  ['pending', '승인 대기'], ['users', '사용자'], ['subjects', '과목'], ['classes', '학급'], ['diag', '연결 점검'], ['data', '예시 데이터·백업']
+  ['pending', '승인 대기'], ['users', '사용자'], ['subjects', '과목'], ['classes', '학급'], ['items', '문항'], ['diag', '연결 점검'], ['data', '예시 데이터·백업']
 ];
+const TEACHER_TABS = ['items'];
 const CLASS_ROLES = ['담당교사', '협력교사', '전문교원', '학생'];
 
 export function adminView(ctx, tab, id) {
-  if (!TABS.some((t) => t[0] === tab)) { go('/admin/pending'); return; }
+  const isSuper = store.state.user.role === 'SUPER';
+  const tabs = isSuper ? TABS : TABS.filter((t) => TEACHER_TABS.includes(t[0]));
+  if (!tabs.some((t) => t[0] === tab)) { go('/admin/' + tabs[0][0]); return; }
   const body = h('div', { class: 'admin-body' });
   ctx.shell('/admin', h('section', { class: 'page' },
     h('h1', { class: 'page-title', text: '관리' }),
-    h('nav', { class: 'tabs', 'aria-label': '관리 메뉴' }, TABS.map(([k, label]) =>
+    h('nav', { class: 'tabs', 'aria-label': '관리 메뉴' }, tabs.map(([k, label]) =>
       h('a', { href: '#/admin/' + k, class: 'tab' + (k === tab ? ' active' : ''), 'aria-current': k === tab ? 'page' : null, text: label }))),
     body));
-  const views = { pending: pendingTab, users: usersTab, subjects: subjectsTab, classes: id ? classDetail : classesTab, diag: diagTab, data: dataTab };
+  const views = { pending: pendingTab, users: usersTab, subjects: subjectsTab, classes: id ? classDetail : classesTab, items: itemsTab, diag: diagTab, data: dataTab };
   views[tab](body, id);
 }
 
@@ -30,6 +35,7 @@ function loader(box, fetcher, draw) {
     mount(box, loading());
     try { draw(await fetcher(), run); } catch (e) { mount(box, errorBox(e, run)); }
   };
+  setRefresher(run);
   run();
   return run;
 }

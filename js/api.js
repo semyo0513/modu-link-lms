@@ -1,6 +1,7 @@
 // 서버 호출: fetch POST(text/plain JSON) → Apps Script 웹 앱 URL.
 // text/plain은 '단순 요청'이라 사전 확인(OPTIONS) 없이 전송된다. 웹 앱은 302로 응답 주소를 넘겨주며 fetch가 따라간다.
 import { store } from './store.js';
+import { reqStart, reqEnd } from './sync.js';
 
 const cfg = window.LINK_CONFIG || {};
 export const GAS_URL = String(cfg.GAS_URL || '').trim();
@@ -51,13 +52,17 @@ export async function call(action, payload = {}, { timeout = 25000, retries = 0 
   const body = { action, payload, token: store.state.token || undefined, requestId: Date.now().toString(36) + '-' + (++seq) };
   let attempt = 0;
   for (;;) {
+    const t0 = performance.now();
+    reqStart();
     try {
       const res = await post(body, timeout);
-      if (res && res.ok) return res.data;
+      if (res && res.ok) { reqEnd(true, Math.round(performance.now() - t0)); return res.data; }
       const err = (res && res.error) || { code: 'BAD_RESPONSE', message: '알 수 없는 응답' };
+      reqEnd(true, Math.round(performance.now() - t0));   // 서버와는 연결됨(요청만 거부)
       if (err.code === 'AUTH') authListeners.forEach((fn) => fn(err));
       throw new ApiError(err.code, err.message);
     } catch (e) {
+      if (e.code === 'NETWORK' || e.code === 'TIMEOUT' || e.code === 'BAD_RESPONSE') reqEnd(false, null, e);
       const transient = e.code === 'NETWORK' || e.code === 'TIMEOUT' || e.code === 'BUSY';
       if (!transient || attempt >= retries) throw e;
       attempt++;
@@ -85,3 +90,43 @@ export async function probe(n = 3) {
   }
   return out;
 }
+
+// ---- 화면용 캐시(stale-while-revalidate): 저장된 결과를 먼저 보여 주고, 새 결과가 다르면 다시 그린다 ----
+// 탭을 닫으면 사라지는 sessionStorage에만 둔다(실명이 들어 있을 수 있으므로). 로그아웃하면 지운다.
+const mem = new Map();
+const SS = 'link.c.';
+function cacheKey(action, payload) { return (store.state.user ? store.state.user.email : '') + '|' + action + '|' + JSON.stringify(payload || {}); }
+function cacheGet(key) {
+  if (mem.has(key)) return mem.get(key);
+  try { const v = sessionStorage.getItem(SS + key); if (v) { const o = JSON.parse(v); mem.set(key, o); return o; } } catch { /* 저장소 없음 */ }
+  return null;
+}
+function cacheSet(key, data) {
+  const o = { t: Date.now(), data };
+  mem.set(key, o);
+  try { sessionStorage.setItem(SS + key, JSON.stringify(o)); } catch { /* 용량 초과 등 */ }
+}
+export function cacheClear() {
+  mem.clear();
+  try { Object.keys(sessionStorage).filter((k) => k.startsWith(SS)).forEach((k) => sessionStorage.removeItem(k)); } catch { /* 없음 */ }
+}
+
+/**
+ * 여러 요청을 한꺼번에: 모두 캐시에 있으면 즉시 draw(cached), 그다음 서버 결과가 다르면 draw(fresh).
+ * reqs: [[action, payload], ...] → draw(resultsArray, { cached })
+ */
+export async function swr(reqs, draw, opts = {}) {
+  const keys = reqs.map(([a, p]) => cacheKey(a, p));
+  const cached = keys.map(cacheGet);
+  const haveAll = cached.every(Boolean);
+  if (haveAll) draw(cached.map((c) => c.data), { cached: true });
+  let fresh;
+  try { fresh = await Promise.all(reqs.map(([a, p]) => call(a, p, { retries: 2, ...opts }))); }
+  catch (e) { if (haveAll && e.code !== 'AUTH' && e.code !== 'FORBIDDEN') return cached.map((c) => c.data); throw e; }   // 저장본을 계속 보여 주고 동기화 아이콘이 오류를 알린다
+  const changed = !haveAll || fresh.some((d, i) => JSON.stringify(d) !== JSON.stringify(cached[i].data));
+  fresh.forEach((d, i) => cacheSet(keys[i], d));
+  if (changed) draw(fresh, { cached: false });
+  return fresh;
+}
+
+store.subscribe((s, patch) => { if ('user' in patch && !patch.user) cacheClear(); });

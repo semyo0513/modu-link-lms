@@ -1,6 +1,7 @@
 // 홈 · 학급 명단(좌석)
 import { store } from '../store.js';
-import { call } from '../api.js';
+import { call, swr } from '../api.js';
+import { setRefresher } from '../sync.js';
 import { h, icon, mount, loading, empty, errorBox, badge, nameEl, roleKo } from '../ui.js';
 
 function greeting(u) {
@@ -24,15 +25,12 @@ export function homeView(ctx) {
           u.role === 'STUDENT' ? ', ' + (u.name || '') + '님' : (store.state.protect ? ', 선생님' : [', ', h('span', { class: 'sensitive', text: u.name || '' }), ' 선생님']))),
       h('span', { class: 'role-pill', text: roleKo(u.role) })),
     box));
+  mount(box, loading());
   const load = async () => {
-    mount(box, loading());
-    try {
-      const d = await call('home', {}, { retries: 2 });
-      render(box, d);
-    } catch (e) {
-      mount(box, errorBox(e, load));
-    }
+    try { await swr([['home', {}]], ([d]) => render(box, d)); }
+    catch (e) { mount(box, errorBox(e, load)); }
   };
+  setRefresher(load);
   load();
 }
 
@@ -68,7 +66,7 @@ function render(box, d) {
         h('p', { class: 'muted', text: '학생 ' + (c.student_count || 0) + '명 · ' + (c.layout ? c.layout.cols + '열×' + c.layout.rows + '행' : '') })))));
   }
   blocks.push(h('div', { class: 'grid two' },
-    h('div', { class: 'card' }, h('h2', { class: 'card-title', text: '다음 차시 약속' }), empty('아직 약속이 없습니다', '수업 콕핏(2차)에서 댓글을 ‘다음 차시 약속’으로 지정하면 여기에 모입니다.')),
+    h('div', { class: 'card' }, h('h2', { class: 'card-title', text: '다음 차시 약속' }), empty('아직 약속이 없습니다', '수업 콕핏의 ‘3분 마무리’에서 남긴 다음 차시 지원이 여기에 모일 예정입니다.')),
     h('div', { class: 'card' }, h('h2', { class: 'card-title', text: '새 댓글' }), empty('새 댓글이 없습니다'))));
   mount(box, blocks);
 }
@@ -79,13 +77,14 @@ export function classView(ctx, classId) {
     h('a', { href: '#/home', class: 'back' }, icon('back', 18), '홈'),
     box));
   const load = async () => {
-    mount(box, loading());
     try {
       const reveal = !store.state.protect;
-      const d = await call('roster.get', { class_id: classId, reveal }, { retries: 2 });
-      renderRoster(box, d);
+      // 실명 보기는 열람 기록을 남겨야 하므로 저장본을 쓰지 않는다
+      if (reveal) renderRoster(box, await call('roster.get', { class_id: classId, reveal }, { retries: 2 }));
+      else await swr([['roster.get', { class_id: classId, reveal: false }]], ([d]) => renderRoster(box, d));
     } catch (e) { mount(box, errorBox(e, load)); }
   };
+  setRefresher(load);
   load();
 }
 
@@ -115,7 +114,7 @@ function renderRoster(box, d) {
       h('div', null, h('p', { class: 'eyebrow', text: c.subject_name || '' }), h('h1', { class: 'page-title', text: c.title })),
       h('div', { class: 'row-actions' },
         h('a', { class: 'btn', href: '#/class/' + encodeURIComponent(c.class_id) + '/seats' }, icon('grid', 18), '좌석 편집'),
-        h('a', { class: 'btn', href: '#/cockpit' }, icon('cockpit', 18), '수업 시작(2차)'))),
+        h('a', { class: 'btn primary', href: '#/cockpit/' + encodeURIComponent(c.class_id) }, icon('cockpit', 18), '수업 시작'))),
     h('div', { class: 'card' },
       h('div', { class: 'card-head' },
         h('h2', { class: 'card-title', text: '좌석 · 학생 ' + d.students.length + '명' }),

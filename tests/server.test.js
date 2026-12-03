@@ -389,3 +389,201 @@ test('좌석 배치 저장: 권한·통로·중복·미지정·학급 설정 변
   const c2 = ok(env.call('classes', {}, tok)).find((c) => c.class_id === 'DEMO-C1');
   assert.deepEqual(c2.layout.blocked, ['1:4', '2:4', '3:4']);
 });
+
+// ---------------------------------------------------------------- 2차: 수업 콕핏
+function demoTeachers(env, tok) {
+  const d = ok(env.call('seedDemo', {}, tok));
+  const login = (email, pw) => {
+    const c = d.credentials.find((x) => x.email === email);
+    const r = ok(env.call('login', { email, password: c.temp_pw }));
+    return ok(env.call('setPassword', { newPassword: pw }, r.token)).token;
+  };
+  return { d, t1: login('teacher1@demo.link', 'teacher-pass-1'), t2: login('teacher2@demo.link', 'teacher-pass-2'),
+    s1: login('student01@demo.link', 'student-pass-1') };
+}
+
+test('콕핏: 두 교사가 같은 세션 · 신호 기록 · 재전송 중복 0 · 태그 수정 · 취소', () => {
+  const { env, owner } = boot();
+  const tok = superToken(env, owner);
+  const { t1, t2, s1 } = demoTeachers(env, tok);
+  const a = ok(env.call('session.start', { class_id: 'DEMO-C1' }, t1));
+  assert.equal(a.joined, false);
+  assert.equal(a.students.length, 30);
+  assert.ok(a.students.every((s) => !('name' in s)), '기본은 코드명');
+  assert.equal(a.session.current_phase, 'intro');
+  assert.ok(a.tags.includes('#부호혼동'));
+  const b = ok(env.call('session.start', { class_id: 'DEMO-C1' }, t2));
+  assert.equal(b.joined, true);
+  assert.equal(b.session.session_id, a.session.session_id, '두 번째 교사는 같은 세션에 합류');
+  assert.equal(b.my_role, '협력교사');
+  const sid = a.session.session_id, code = a.students[0].code;
+
+  // 노랑 기록 → 같은 client_event_id로 재전송 → 1건
+  const o1 = ok(env.call('obs.upsert', { session_id: sid, client_event_id: 'ce-1', student_code: code, signal: 'Y' }, t1));
+  ok(env.call('obs.upsert', { session_id: sid, client_event_id: 'ce-1', student_code: code, signal: 'Y' }, t1));
+  // 태그 고르기 = 같은 기록에 합치기
+  ok(env.call('obs.upsert', { session_id: sid, client_event_id: 'ce-1', student_code: code, signal: 'Y', tags: ['부호혼동', '#교구필요'], memo: '수직선 방향 반대로 셈' }, t1));
+  const rows = env.sheetRows('Observations');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].tags, '#부호혼동 #교구필요');
+  assert.equal(rows[0].author_role, '담당교사');
+  assert.equal(rows[0].phase, 'intro');
+  // 다른 교사는 내 기록을 못 고침
+  fail(env.call('obs.upsert', { session_id: sid, client_event_id: 'ce-1', student_code: code, signal: 'G' }, t2), 'FORBIDDEN');
+  // 갱신: rev가 같으면 unchanged, 바뀌면 목록
+  const p1 = ok(env.call('radar.poll', { session_id: sid, rev: o1.rev }, t2));
+  assert.equal(p1.obs.length, 1);
+  assert.equal(p1.obs[0].mine, false);
+  assert.ok(!JSON.stringify(p1).includes('@demo.link'), '응답에 이메일 없음');
+  const p2 = ok(env.call('radar.poll', { session_id: sid, rev: p1.rev }, t2));
+  assert.equal(p2.unchanged, true);
+  // 취소(되돌리기)
+  ok(env.call('obs.void', { session_id: sid, client_event_id: 'ce-1' }, t1));
+  fail(env.call('obs.void', { session_id: sid, client_event_id: 'ce-1' }, t2), 'FORBIDDEN');
+  assert.equal(env.sheetRows('Observations')[0].voided, 'TRUE');
+  const p3 = ok(env.call('radar.poll', { session_id: sid, rev: p2.rev }, t2));
+  assert.equal(p3.obs[0].v, true);
+  // 잘못된 입력·권한
+  fail(env.call('obs.upsert', { session_id: sid, client_event_id: 'x', student_code: 'SNOPE', signal: 'G' }, t1), 'INVALID');
+  fail(env.call('obs.upsert', { session_id: sid, client_event_id: 'x', student_code: code, signal: 'B' }, t1), 'INVALID');
+  fail(env.call('obs.upsert', { session_id: sid, client_event_id: 'x', student_code: code, signal: 'G', memo: 'x'.repeat(201) }, t1), 'INVALID');
+  fail(env.call('radar.poll', { session_id: sid }, s1), 'FORBIDDEN');
+  fail(env.call('session.start', { class_id: 'DEMO-C1' }, s1), 'FORBIDDEN');
+  ok(env.call('signup', { email: 'other@t.kr', password: 'password1', name: 'O', role: 'TEACHER' }));
+  ok(env.call('approve', { email: 'other@t.kr', role: 'TEACHER' }, tok));
+  const to = ok(env.call('login', { email: 'other@t.kr', password: 'password1' })).token;
+  fail(env.call('radar.poll', { session_id: sid }, to), 'FORBIDDEN');
+  fail(env.call('obs.upsert', { session_id: sid, client_event_id: 'z', student_code: code, signal: 'G' }, to), 'FORBIDDEN');
+});
+
+test('콕핏: 레이더 분담(먼저 누른 교사만) · 지원 완료 · 구간 · 종료 · 캐시 없이 복구', () => {
+  const { env, owner } = boot();
+  const tok = superToken(env, owner);
+  const { t1, t2 } = demoTeachers(env, tok);
+  const st = ok(env.call('session.start', { class_id: 'DEMO-C1' }, t1));
+  const sid = st.session.session_id, [c1, c2] = st.students.map((s) => s.code);
+  const r = ok(env.call('obs.upsert', { session_id: sid, client_event_id: 'r1', student_code: c1, signal: 'R', tags: ['#선수개념'] }, t1)).obs;
+  assert.equal(r.cs, 'OPEN');
+  ok(env.call('case.claim', { session_id: sid, obs_id: r.id }, t2));
+  const e = fail(env.call('case.claim', { session_id: sid, obs_id: r.id }, t1), 'CONFLICT');
+  assert.match(e.message, /협력교사/);
+  const pv = ok(env.call('radar.poll', { session_id: sid }, t1)).obs[0];
+  assert.equal(pv.cs, 'CLAIMED');
+  assert.equal(pv.cbRole, '협력교사');
+  assert.equal(pv.cbMe, false);
+  ok(env.call('case.resolve', { session_id: sid, obs_id: r.id, support_method: '1:1 수직선' }, t2));
+  fail(env.call('case.claim', { session_id: sid, obs_id: r.id }, t1), 'CONFLICT');
+  // 빨강 → 초록으로 고치면 열린 요청이 닫힘
+  ok(env.call('obs.upsert', { session_id: sid, client_event_id: 'r2', student_code: c2, signal: 'R' }, t1));
+  ok(env.call('obs.upsert', { session_id: sid, client_event_id: 'r2', student_code: c2, signal: 'G' }, t1));
+  // 구간 이동
+  const ph = ok(env.call('session.setPhase', { session_id: sid, phase: 'concept' }, t2));
+  assert.equal(ph.session.current_phase, 'concept');
+  assert.equal(ph.session.phase_log.length, 2);
+  fail(env.call('session.setPhase', { session_id: sid, phase: 'nope' }, t2), 'INVALID');
+  const g = ok(env.call('obs.upsert', { session_id: sid, client_event_id: 'g1', student_code: c2, signal: 'G' }, t2)).obs;
+  assert.equal(g.ph, 'concept');
+  // 캐시가 모두 지워져도 시트에서 같은 상태로 복구
+  const before = ok(env.call('radar.poll', { session_id: sid }, t1));
+  env.cache.clear();
+  const after = ok(env.call('radar.poll', { session_id: sid }, t1));
+  const strip = (o) => o.obs.map(({ id, code, sig, cs, v, ph: p, tags }) => ({ id, code, sig, cs, v, p, tags }));
+  assert.deepEqual(strip(after), strip(before));
+  assert.equal(after.session.current_phase, 'concept');
+  // 종료 → 같은 날 다시 시작하면 새 세션
+  ok(env.call('session.end', { session_id: sid }, t1));
+  assert.equal(env.sheetRows('Sessions')[0].status, 'ENDED');
+  const again = ok(env.call('session.start', { class_id: 'DEMO-C1' }, t1));
+  assert.notEqual(again.session.session_id, sid);
+  assert.equal(again.obs.length, 0, '새 세션은 관찰 0건');
+  // 진행 중 세션 목록
+  const live = ok(env.call('session.live', {}, t2));
+  assert.equal(live.length, 1);
+  // 예시 데이터 지우기 → 관찰도 정리, 캐시 무효화
+  ok(env.call('clearDemo', {}, tok));
+  assert.equal(env.sheetRows('Observations').length, 0);
+  assert.equal(env.sheetRows('Sessions').length, 0);
+});
+
+test('콕핏: 갱신 요청은 바뀐 것이 없으면 시트를 읽지 않음(빠른 경로)', () => {
+  const { env, owner } = boot();
+  const tok = superToken(env, owner);
+  const { t1 } = demoTeachers(env, tok);
+  const st = ok(env.call('session.start', { class_id: 'DEMO-C1' }, t1));
+  const sid = st.session.session_id;
+  const p = ok(env.call('radar.poll', { session_id: sid, rev: st.rev }, t1));
+  assert.equal(p.unchanged, true);
+  // 시트 읽기 횟수 측정
+  let reads = 0;
+  const orig = env.ss.getSheetByName('Observations').getRange.bind(env.ss.getSheetByName('Observations'));
+  for (const sh of env.ss.getSheets()) { const g = sh.getRange.bind(sh); sh.getRange = (...a) => { reads++; return g(...a); }; }
+  for (let i = 0; i < 5; i++) assert.equal(ok(env.call('radar.poll', { session_id: sid, rev: st.rev }, t1)).unchanged, true);
+  assert.equal(reads, 0, '빠른 경로에서 시트 읽기 0회');
+  void orig;
+});
+
+// ---------------------------------------------------------------- 문항은행
+test('문항은행: 유형별 검사 · 판(version) · 상태 · 목록 · CSV 등록 · 권한', () => {
+  const { env, owner } = boot();
+  const tok = superToken(env, owner);
+  const { t1, s1 } = demoTeachers(env, tok);
+  const math = env.sheetRows('Subjects').find((s) => s.name === '수학').subject_id;
+  const base = { subject_id: math, unit: '정수와 유리수의 덧셈', stage: '중등', difficulty: 2 };
+  // 객관식
+  const c = ok(env.call('item.save', { ...base, type: 'CHOICE', stem: '(+3) + (−5) 의 값은?', choices: ['2', '-2', '8', '-8'], answer: '2', hints: ['수직선에서 오른쪽으로 3', ''] }, t1));
+  assert.equal(c.version, 1);
+  assert.equal(c.status, 'DRAFT');
+  assert.deepEqual(c.hints, ['수직선에서 오른쪽으로 3']);
+  fail(env.call('item.save', { ...base, type: 'CHOICE', stem: 'x', choices: ['1'], answer: '1' }, t1), 'INVALID');
+  fail(env.call('item.save', { ...base, type: 'CHOICE', stem: 'x', choices: ['1', '2'], answer: '3' }, t1), 'INVALID');
+  // 수치: 여러 표현 허용, 읽을 수 없으면 거부
+  const n = ok(env.call('item.save', { ...base, type: 'NUMERIC', stem: '(−1/2) + (+1/3)', answer: '−1/6', require_reduced: true }, t1));
+  assert.equal(n.require_reduced, true);
+  fail(env.call('item.save', { ...base, type: 'NUMERIC', stem: 'x', answer: '1/0' }, t1), 'INVALID');
+  fail(env.call('item.save', { ...base, type: 'NUMERIC', stem: 'x', answer: '약 3' }, t1), 'INVALID');
+  // 단계 검사
+  fail(env.call('item.save', { ...base, stage: '고등', type: 'TEXT', stem: 'x', answer: 'y' }, t1), 'INVALID');
+  // 서술은 정답 없이 가능
+  ok(env.call('item.save', { ...base, type: 'ESSAY', stem: '왜 그런지 설명하시오.' }, t1));
+  // 수정 → 2판, 1판은 남음
+  const c2 = ok(env.call('item.save', { ...base, item_id: c.item_id, type: 'CHOICE', stem: '(+3) + (−5) = ?', choices: ['2', '-2', '8'], answer: '2' }, tok));
+  assert.equal(c2.version, 2);
+  assert.equal(env.sheetRows('Items').filter((r) => r.item_id === c.item_id).length, 2);
+  const hist = ok(env.call('item.history', { item_id: c.item_id }, t1));
+  assert.deepEqual(hist.map((h) => h.version), [2, 1]);
+  // 게시 → 목록은 최신 판만
+  ok(env.call('item.status', { item_id: c.item_id, status: 'PUBLISHED' }, t1));
+  const list = ok(env.call('items.list', {}, t1));
+  assert.equal(list.length, 3);
+  const lc = list.find((x) => x.item_id === c.item_id);
+  assert.deepEqual([lc.version, lc.status, lc.stem], [2, 'PUBLISHED', '(+3) + (−5) = ?']);
+  // A9: 수식·태그 그대로
+  const weird = ok(env.call('item.save', { ...base, type: 'TEXT', stem: '=1+1 <img src=x> $\\frac{1}{2}$', answer: '-3|−3' }, t1));
+  assert.equal(ok(env.call('items.list', {}, t1)).find((x) => x.item_id === weird.item_id).stem, '=1+1 <img src=x> $\\frac{1}{2}$');
+  // CSV 등록
+  const imp = ok(env.call('items.import', { rows: [
+    { _line: 2, subject: '수학', unit: '덧셈', type: '수치', stem: '(−7) + (+4)', answer: '-3' },
+    { _line: 3, subject: '수학', type: '객관식', stem: '1/2 + 1/3', choices: ['5/6', '2/5'], answer: '1' },
+    { _line: 4, subject: '없는과목', type: '단답', stem: 'x', answer: 'y' },
+    { _line: 5, subject: '국어', type: '서술', stem: '근거를 들어 쓰시오.' }
+  ] }, t1));
+  assert.deepEqual([imp.added, imp.failed], [3, 1]);
+  assert.match(imp.results[2].note, /없는과목/);
+  // 학생은 문항(정답 포함)을 볼 수 없음
+  fail(env.call('items.list', {}, s1), 'FORBIDDEN');
+  fail(env.call('item.save', { ...base, type: 'TEXT', stem: 'x', answer: 'y' }, s1), 'FORBIDDEN');
+});
+
+test('유리수 읽기', () => {
+  const { env } = boot();
+  const R = (s) => { const r = env.ctx.parseRational_(s); return r ? r.n + '/' + r.d : null; };
+  assert.equal(R('-1/2'), '-1/2');
+  assert.equal(R('−1/2'), '-1/2');
+  assert.equal(R('-0.5'), '-1/2');
+  assert.equal(R('-2/4'), '-1/2');
+  assert.equal(R('(-3)'), '-3/1');
+  assert.equal(R('1/-2'), '-1/2');
+  assert.equal(R('.25'), '1/4');
+  assert.equal(R('1/0'), null);
+  assert.equal(R('abc'), null);
+});

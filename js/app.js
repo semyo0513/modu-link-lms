@@ -1,8 +1,11 @@
 // 앱 진입점: 껍데기(머리글·메뉴·바닥글)와 경로
 import { store } from './store.js';
 import { route, fallback, start, go, current, resolve } from './router.js';
-import { h, icon, mount, empty, toast } from './ui.js';
+import { h, icon, mount, empty, toast, ago } from './ui.js';
 import { onAuthLost, isConfigured } from './api.js';
+import { onSync, setRefresher } from './sync.js';
+import { syncNow, flush } from './outbox.js';
+import { cockpitListView, cockpitView } from './features/cockpit.js';
 import { loginView, signupView, setPasswordView, accountView } from './features/auth.js';
 import { homeView, classView } from './features/home.js';
 import { adminView } from './features/admin.js';
@@ -19,7 +22,7 @@ const NAV = [
   { path: '/cockpit', label: '수업', icon: 'cockpit', roles: ['SUPER', 'TEACHER'] },
   { path: '/activities', label: '활동', icon: 'tasks', roles: ['SUPER', 'TEACHER', 'STUDENT'] },
   { path: '/insights', label: '분석', icon: 'chart', roles: ['SUPER', 'TEACHER'] },
-  { path: '/admin', label: '관리', icon: 'settings', roles: ['SUPER'] }
+  { path: '/admin', label: '관리', icon: 'settings', roles: ['SUPER', 'TEACHER'] }
 ];
 
 function footer() {
@@ -40,9 +43,49 @@ function toggleBtn(label, iconOn, iconOff, pressed, onclick, cls) {
     icon(pressed ? iconOn : iconOff, 18), h('span', { class: 'chip-label', text: label }));
 }
 
+// ---- 동기화 아이콘(우측 상단): 상태 표시 + 누르면 즉시 동기화 ----
+let syncUnsub = null, syncTick = null;
+function syncButton() {
+  const ico = h('span', { class: 'sync-ico' });
+  const label = h('span', { class: 'sync-label' });
+  const count = h('span', { class: 'sync-count', hidden: true });
+  const btn = h('button', { class: 'sync-btn', type: 'button', 'data-testid': 'sync' }, ico, label, count);
+  let spinning = false;
+  const paint = (st) => {
+    let state, text, title;
+    if (st.inflight > 0 || spinning) { state = 'busy'; text = '동기화 중'; title = '서버와 주고받는 중'; }
+    else if (st.offline) { state = 'off'; text = '연결 끊김'; title = '서버에 연결하지 못했습니다. 기록은 기기에 저장되어 연결되면 자동으로 보냅니다.'; }
+    else if (st.pending > 0) { state = 'pending'; text = '보낼 기록'; title = '보내지 못한 기록 ' + st.pending + '건 — 눌러서 지금 보내기'; }
+    else if (st.lastOk) { state = 'ok'; text = ago(st.lastOk); title = '동기화됨(' + ago(st.lastOk) + (st.latency ? ', 응답 ' + st.latency + 'ms' : '') + ') — 눌러서 새로 고침'; }
+    else { state = 'idle'; text = '동기화'; title = '눌러서 새로 고침'; }
+    btn.dataset.state = state;
+    mount(ico, icon(state === 'off' ? 'cloudoff' : 'sync', 18));
+    label.textContent = text;
+    count.hidden = !st.pending;
+    count.textContent = st.pending > 99 ? '99+' : String(st.pending);
+    btn.title = title;
+    btn.setAttribute('aria-label', '동기화 상태: ' + title);
+  };
+  btn.onclick = async () => {
+    if (spinning) return;
+    spinning = true;
+    btn.disabled = true;
+    try { await syncNow(); toast('동기화했습니다'); }
+    catch (e) { toast(e.message || '동기화하지 못했습니다', 'error'); }
+    finally { spinning = false; btn.disabled = false; paint(lastSt); }
+  };
+  let lastSt = null;
+  if (syncUnsub) syncUnsub();
+  syncUnsub = onSync((st) => { lastSt = st; paint(st); });
+  clearInterval(syncTick);
+  syncTick = setInterval(() => { if (lastSt && document.contains(btn)) paint(lastSt); }, 15000);
+  return btn;
+}
+
 /** 로그인 후 화면 */
 function shell(active, content) {
   const u = store.state.user;
+  setRefresher(null);   // 화면마다 자기 '다시 불러오기'를 등록한다
   const items = NAV.filter((n) => n.roles.includes(u.role));
   const navLink = (n, cls) => h('a', { href: '#' + n.path, class: cls + (active === n.path ? ' active' : ''), 'aria-current': active === n.path ? 'page' : null }, icon(n.icon, 20), h('span', { text: n.label }));
   const protect = store.state.protect;
@@ -50,6 +93,7 @@ function shell(active, content) {
     h('a', { href: '#/home', class: 'brand' }, h('span', { class: 'logo sm', 'aria-hidden': 'true' }, icon('link', 18)), h('span', { class: 'brand-name', text: APP_NAME })),
     h('nav', { class: 'topnav', 'aria-label': '주 메뉴' }, items.map((n) => navLink(n, 'topnav-link'))),
     h('div', { class: 'top-actions' },
+      syncButton(),
       u.role !== 'STUDENT' ? toggleBtn(protect ? '코드명 보호' : '실명 보기', 'shield', 'eye', protect, () => {
         if (seatsDirty() && !window.confirm('저장하지 않은 좌석 변경이 사라집니다. 계속할까요?')) return;
         store.set({ protect: !store.state.protect });
@@ -101,12 +145,13 @@ route('/account', needAuth(() => accountView(ctx)));
 route('/home', needAuth(() => homeView(ctx)));
 route('/class/:id', needAuth((p) => classView(ctx, p.id), ['SUPER', 'TEACHER']));
 route('/class/:id/seats', needAuth((p) => seatEditorView(ctx, p.id), ['SUPER', 'TEACHER']));
-route('/cockpit', needAuth(() => shell('/cockpit', later('수업 콕핏', '2차', '신호등·레이더·분담·댓글·3분 마무리를 이 화면에서 기록합니다.')), ['SUPER', 'TEACHER']));
+route('/cockpit', needAuth(() => cockpitListView(ctx), ['SUPER', 'TEACHER']));
+route('/cockpit/:id', needAuth((p) => cockpitView(ctx, p.id), ['SUPER', 'TEACHER']));
 route('/activities', needAuth(() => shell('/activities', later('활동', '3차', '문항은행·활동 만들기·학생 풀이가 이 화면에 들어옵니다.'))));
 route('/insights', needAuth(() => shell('/insights', later('분석', '4차', '구간 히트맵·신호/태그 막대·학생 타임라인 등이 들어옵니다.')), ['SUPER', 'TEACHER']));
-route('/admin', needAuth(() => go('/admin/pending'), ['SUPER']));
-route('/admin/:tab', needAuth((p) => adminView(ctx, p.tab), ['SUPER']));
-route('/admin/:tab/:id', needAuth((p) => adminView(ctx, p.tab, p.id), ['SUPER']));
+route('/admin', needAuth(() => go(store.state.user.role === 'SUPER' ? '/admin/pending' : '/admin/items'), ['SUPER', 'TEACHER']));
+route('/admin/:tab', needAuth((p) => adminView(ctx, p.tab), ['SUPER', 'TEACHER']));
+route('/admin/:tab/:id', needAuth((p) => adminView(ctx, p.tab, p.id), ['SUPER', 'TEACHER']));
 fallback(() => go('/'));
 
 onAuthLost(() => {
@@ -116,5 +161,6 @@ onAuthLost(() => {
   if (!['/login', '/signup', '/check'].includes(current())) go('/login');
 });
 
+if (store.state.token) flush();   // 지난번에 못 보낸 기록이 있으면 이어서 보냄
 if (!isConfigured()) console.warn('[LINK] config.js의 GAS_URL이 비어 있습니다.');
 start();
