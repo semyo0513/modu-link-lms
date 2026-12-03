@@ -305,14 +305,22 @@ function dataTab(box) {
   const seed = h('button', { class: 'btn primary' }, '예시 데이터 만들기');
   const clearB = h('button', { class: 'btn danger-outline' }, '예시 데이터 지우기');
   const backup = h('button', { class: 'btn' }, '백업 사본 만들기');
+  const testPw = h('input', { type: 'text', autocomplete: 'off', maxlength: '100', placeholder: '예) demo-1234' });
   seed.onclick = () => busy(seed, async () => {
-    const r = await call('seedDemo', {}, { timeout: 60000 });
+    const pw = testPw.value.trim();
+    if (pw && pw.length < 8) { toast('시험용 비밀번호는 8자 이상이어야 합니다.', 'error'); return; }
+    const r = await call('seedDemo', pw ? { test_password: pw } : {}, { timeout: 120000 });
+    const k = r.counts || {};
+    const shown = r.test_password ? r.credentials.filter((c) => c.role === 'TEACHER' || /student0[1-5]@/.test(c.email)) : r.credentials;
     mount(out, h('div', { class: 'card' },
       h('h3', { class: 'card-title', text: '예시 데이터를 만들었습니다' }),
-      h('p', { class: 'small', text: '가상 학급 1개, 가상 학생 ' + r.students + '명. 아래 계정으로 로그인해 볼 수 있습니다(처음 로그인 때 새 비밀번호 설정).' }),
+      h('p', { class: 'small', text: '가상 학급 ' + (k.classes || 1) + '개(수학·영어), 가상 학생 ' + r.students + '명, 문항 ' + (k.items || 0) + '개, 지난 수업 ' + (k.sessions || 0) + '회(관찰 ' + (k.observations || 0) + '건), 풀이 기록 ' + (k.attempts || 0) + '건, 진단 ' + (k.diagnoses || 0) + '회.' }),
+      h('p', { class: 'small', text: r.test_password
+        ? '시험 모드: 모든 예시 계정(teacher1~3, student01~30@demo.link)이 입력한 비밀번호로 바로 로그인됩니다. 아래는 그중 일부입니다.'
+        : '아래 계정으로 로그인해 볼 수 있습니다(처음 로그인 때 새 비밀번호 설정).' }),
       h('div', { class: 'table-wrap' }, h('table', { class: 'table compact' },
-        h('thead', null, h('tr', null, ['역할', '이메일', '임시 비밀번호'].map((t) => h('th', { text: t })))),
-        h('tbody', null, r.credentials.map((c) => h('tr', null, h('td', { text: c.name }), h('td', null, h('code', { text: c.email })), h('td', null, h('code', { class: 'sensitive', text: c.temp_pw }))))))),
+        h('thead', null, h('tr', null, ['역할', '이메일', r.test_password ? '비밀번호' : '임시 비밀번호'].map((t) => h('th', { text: t })))),
+        h('tbody', null, shown.map((c) => h('tr', null, h('td', { text: c.name }), h('td', null, h('code', { text: c.email })), h('td', null, h('code', { class: 'sensitive', text: c.temp_pw || c.password }))))))),
       h('a', { class: 'btn sm', href: '#/home' }, '홈에서 학급 보기')));
   });
   clearB.onclick = async () => {
@@ -327,7 +335,8 @@ function dataTab(box) {
   mount(box,
     h('div', { class: 'grid two' },
       h('div', { class: 'card' }, h('h3', { class: 'card-title', text: '예시 데이터' }),
-        h('p', { class: 'small muted', text: '심의와 동의가 정리되기 전에는 예시 데이터로만 시연합니다. 가상 학생 30명(6열×5행), 담당·협력교사 1명씩, 로그인 가능한 학생 1명을 만듭니다.' }),
+        h('p', { class: 'small muted', text: '심의와 동의가 정리되기 전에는 예시 데이터로만 시연합니다. 이미 여러 차시가 진행된 상태로 만듭니다: 수학·영어 학급, 교사 3명, 가상 학생 30명, 공개 문항, 지난 수업 관찰·지원 기록, 학생 자율 연습·진단 기록, 공지.' }),
+        field('시험용 비밀번호(선택)', testPw, '넣으면 모든 예시 계정이 이 비밀번호로 바로 로그인됩니다(시험 모드). 비우면 교사 3명·학생 3명에게 임시 비밀번호를 발급합니다.'),
         h('div', { class: 'row-actions' }, clearB, seed)),
       h('div', { class: 'card' }, h('h3', { class: 'card-title', text: '백업' }),
         h('p', { class: 'small muted', text: '현재 시트 전체를 같은 Drive에 사본으로 저장합니다. 매월 1회 권장. 백업에도 같은 보호·보존 기간이 적용됩니다.' }),

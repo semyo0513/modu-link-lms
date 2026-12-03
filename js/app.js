@@ -11,6 +11,7 @@ import { homeView, classView } from './features/home.js';
 import { adminView } from './features/admin.js';
 import { checkView } from './features/check.js';
 import { seatEditorView, seatsDirty } from './features/seats.js';
+import { learnView, practiceView, diagView, reportView } from './features/learn.js';
 
 const APP_NAME = (window.LINK_CONFIG && window.LINK_CONFIG.APP_NAME) || '모두의 이음';
 document.title = APP_NAME;
@@ -20,6 +21,7 @@ const root = document.getElementById('app');
 const NAV = [
   { path: '/home', label: '홈', icon: 'home', roles: ['SUPER', 'TEACHER', 'STUDENT'] },
   { path: '/cockpit', label: '수업', icon: 'cockpit', roles: ['SUPER', 'TEACHER'] },
+  { path: '/learn', label: '스스로', icon: 'spark', roles: ['STUDENT'] },
   { path: '/activities', label: '활동', icon: 'tasks', roles: ['SUPER', 'TEACHER', 'STUDENT'] },
   { path: '/insights', label: '분석', icon: 'chart', roles: ['SUPER', 'TEACHER'] },
   { path: '/admin', label: '관리', icon: 'settings', roles: ['SUPER', 'TEACHER'] }
@@ -147,6 +149,12 @@ route('/class/:id', needAuth((p) => classView(ctx, p.id), ['SUPER', 'TEACHER']))
 route('/class/:id/seats', needAuth((p) => seatEditorView(ctx, p.id), ['SUPER', 'TEACHER']));
 route('/cockpit', needAuth(() => cockpitListView(ctx), ['SUPER', 'TEACHER']));
 route('/cockpit/:id', needAuth((p) => cockpitView(ctx, p.id), ['SUPER', 'TEACHER']));
+route('/learn', needAuth(() => learnView(ctx), ['STUDENT']));
+route('/learn/practice/:sid', needAuth((p) => practiceView(ctx, p.sid, 'mix'), ['STUDENT']));
+route('/learn/practice/:sid/:unit', needAuth((p) => practiceView(ctx, p.sid, 'unit', p.unit), ['STUDENT']));
+route('/learn/wrong/:sid', needAuth((p) => practiceView(ctx, p.sid, 'wrong'), ['STUDENT']));
+route('/learn/diag/:sid', needAuth((p) => diagView(ctx, p.sid), ['STUDENT']));
+route('/learn/report/:tid', needAuth((p) => reportView(ctx, p.tid), ['STUDENT']));
 route('/activities', needAuth(() => shell('/activities', later('활동', '3차', '문항은행·활동 만들기·학생 풀이가 이 화면에 들어옵니다.'))));
 route('/insights', needAuth(() => shell('/insights', later('분석', '4차', '구간 히트맵·신호/태그 막대·학생 타임라인 등이 들어옵니다.')), ['SUPER', 'TEACHER']));
 route('/admin', needAuth(() => go(store.state.user.role === 'SUPER' ? '/admin/pending' : '/admin/items'), ['SUPER', 'TEACHER']));

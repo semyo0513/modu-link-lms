@@ -7,15 +7,17 @@
  *   2) 함수 목록에서 setup 선택 → 실행 → 권한 승인
  *   3) 배포 → 새 배포 → 웹 앱 (실행: 나 / 액세스: 모든 사용자) → URL(/exec) 전달
  *
- * 구역: [CORE] [SCHEMA] [TABLE] [AUTH] [ADMIN] [CLASS] [COCKPIT] [ITEMS] [HOME] [DIAG] [DEMO] [MENU]
+ * v2.1: 학생 자율 학습(스스로 연습 · 나의 진단 · 오답 다시 풀기) · 교사용 자율 학습 현황 · 지난 수업 기록 · 다회차 예시 데이터
+ *
+ * 구역: [CORE] [SCHEMA] [TABLE] [AUTH] [ADMIN] [CLASS] [COCKPIT] [ITEMS] [SELF] [HOME] [DIAG] [DEMO] [MENU]
  */
 
 // ============================================================ [CORE]
 
 var APP = {
   NAME: '모두의 이음',
-  VERSION: '2.0.0',
-  SCHEMA_VERSION: 2,
+  VERSION: '2.1.0',
+  SCHEMA_VERSION: 3,
   TZ: 'Asia/Seoul'
 };
 
@@ -172,7 +174,8 @@ var SCHEMA = {
   Comments: ['comment_id', 'class_id', 'obs_id', 'session_id', 'kind', 'author_email', 'body', 'done', 'voided', 'created_at'],
   StageLog: ['log_id', 'student_code', 'subject_id', 'from_stage', 'to_stage', 'evidence_json', 'proposed_at', 'approved_by', 'approved_at', 'reason'],
   Notices: ['notice_id', 'class_id', 'title', 'body', 'created_by', 'created_at', 'active'],
-  AuditLog: ['log_id', 'ts', 'email', 'action', 'target', 'result']
+  AuditLog: ['log_id', 'ts', 'email', 'action', 'target', 'result'],
+  SelfTests: ['test_id', 'student_code', 'subject_id', 'class_id', 'kind', 'item_refs_json', 'status', 'started_at', 'finished_at', 'result_json']
 };
 
 var DROPDOWNS = {
@@ -1617,6 +1620,525 @@ def_('items.import', { roles: ['SUPER', 'TEACHER'], lock: true }, function (ctx)
   return { added: add.length, failed: results.length - add.length, results: results };
 });
 
+// ============================================================ [SELF]
+// 학생 자율 학습: 스스로 연습(문항 하나씩 · 힌트 단계 · 즉시 채점) + 나의 진단(단원별 상태) + 오답 다시 풀기.
+// 규칙: 제출 전에는 정답·해설을 보내지 않는다. 수준 번호·등급·순위·타인 비교는 보내지 않는다(단원별 '상태 말'만).
+// 학생 응답에는 다른 학생 정보, 관찰 기록, 결손 태그가 들어가지 않는다.
+
+var SELF_ACT = 'SELF';
+var DIAG_MAX = 12;
+var NO_UNIT = '(단원 없음)';
+
+function requireStudent_(user) {
+  if (!user.student_code) throw err_('FORBIDDEN', '학생 코드가 없는 계정입니다. 관리자에게 문의하세요.');
+}
+
+/** 학생이 듣는 수업의 과목들: subject_id → { name, class_id, stages } */
+function studentSubjects_(user) {
+  var out = {}, sm = subjectsMap_();
+  myClasses_(user).forEach(function (c) {
+    var s = sm[c.subject_id];
+    if (!s || s.active === 'N' || out[c.subject_id]) return;
+    out[c.subject_id] = { subject_id: c.subject_id, name: s.name, class_id: c.class_id, class_title: c.title,
+      stages: String(s.stage_labels || '').split('|').filter(String) };
+  });
+  return out;
+}
+function requireMySubject_(user, subjectId) {
+  var subs = studentSubjects_(user);
+  var s = subs[req_(subjectId, 40, '과목')];
+  if (!s) throw err_('FORBIDDEN', '내 수업의 과목이 아닙니다.');
+  return s;
+}
+
+/** 스스로 풀 수 있는 문항: 공개된 최신 판, 서술형 제외 */
+function practicePool_(subjectId, best) {
+  best = best || latestItems_();
+  var out = [];
+  Object.keys(best).forEach(function (id) {
+    var r = best[id];
+    if (r.subject_id === subjectId && r.status === 'PUBLISHED' && r.type !== 'ESSAY') out.push(r);
+  });
+  return out;
+}
+function unitOf_(r) { return r.unit || NO_UNIT; }
+function stageIdx_(stages, st) { var i = stages.indexOf(st); return i < 0 ? stages.length : i; }
+
+function itemRowAt_(id, ver) {
+  var hit = null;
+  if (ver) tbl_('Items').rows.forEach(function (r) { if (r.item_id === id && String(r.version) === String(ver)) hit = r; });
+  return hit || latestItems_()[id] || null;
+}
+
+/** 학생에게 보내는 문항(정답·해설·힌트 내용 없음) */
+function studentItemView_(r) {
+  return {
+    item_id: r.item_id, version: Number(r.version) || 1, type: r.type, stem: r.stem, alt_text: r.alt_text,
+    choices: r.type === 'CHOICE' ? parseJson_(r.choices_json, []) : [], unit: unitOf_(r), stage: r.stage, prereq: r.prereq,
+    difficulty: Number(r.difficulty) || 1, hints_count: parseJson_(r.hints_json, []).length, require_reduced: r.require_reduced === 'Y'
+  };
+}
+
+function normText_(s) {
+  return String(s === undefined || s === null ? '' : s).replace(/[\s ]+/g, ' ').trim().toLowerCase().replace(/[.!?。]+$/, '');
+}
+
+/** 서버 채점. 객관식: 번호 / 단답: 공백·대소문자 정리 후 비교(| 로 여러 정답) / 수치: 유리수로 비교 */
+function gradeItem_(r, response) {
+  var resp = String(response === undefined || response === null ? '' : response).trim();
+  if (!resp) return { correct: false, empty: true };
+  if (r.type === 'CHOICE') return { correct: String(Number(resp.replace(/[^\d]/g, '') || 0)) === String(r.answer) };
+  if (r.type === 'TEXT') {
+    var n = normText_(resp);
+    return { correct: String(r.answer).split('|').some(function (a) { return normText_(a) === n; }) };
+  }
+  if (r.type === 'NUMERIC') {
+    var v = parseRational_(resp);
+    if (!v) return { correct: false, note: '수로 읽을 수 없습니다. 정수·소수·분수로 써 주세요. 예) -1/2, 0.5, 3' };
+    var ok = String(r.answer).split('|').some(function (a) { var w = parseRational_(a); return w && w.n * v.d === v.n * w.d; });
+    if (ok && r.require_reduced === 'Y') {
+      var m = /^\(?[+-]?(\d+)\/[+-]?(\d+)\)?$/.exec(resp.replace(/[−–—]/g, '-').replace(/\s+/g, ''));
+      if (m && gcd_(Number(m[1]), Number(m[2])) > 1) return { correct: false, note: '값은 맞지만 기약분수로 나타내야 합니다.' };
+    }
+    return { correct: ok };
+  }
+  return { correct: false };
+}
+
+function answerDisplay_(r) {
+  if (r.type === 'CHOICE') {
+    var ch = parseJson_(r.choices_json, []);
+    return r.answer + '번 ' + (ch[Number(r.answer) - 1] || '');
+  }
+  return String(r.answer || '').split('|').map(function (a) { return a.trim(); }).filter(String).join(' 또는 ');
+}
+function responseDisplay_(r, resp) {
+  if (r.type === 'CHOICE' && resp) {
+    var ch = parseJson_(r.choices_json, []);
+    var k = Number(String(resp).replace(/[^\d]/g, ''));
+    return k ? k + '번 ' + (ch[k - 1] || '') : String(resp);
+  }
+  return String(resp || '');
+}
+
+function byCreated_(a, b) { return a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0; }
+function seoulDate_(iso) {
+  var d = new Date(iso);
+  return isNaN(d.getTime()) ? '' : Utilities.formatDate(d, APP.TZ, 'yyyy-MM-dd');
+}
+function daysAgoDate_(n) { return Utilities.formatDate(new Date(Date.now() - n * 86400000), APP.TZ, 'yyyy-MM-dd'); }
+
+function myAttempts_(code) {
+  return tbl_('Attempts').rows.filter(function (a) { return a.student_code === code; }).sort(byCreated_);
+}
+/** 문항별 마지막 시도 */
+function lastByItem_(atts) {
+  var m = {};
+  atts.forEach(function (a) { m[a.item_id] = a; });
+  return m;
+}
+function isTrue_(v) { return v === 'TRUE' || v === 'true' || v === true; }
+
+/** 단원별 상태 말(등급·점수가 아니라 다음 행동을 안내) */
+function levelOf_(correct, n) {
+  if (!n) return '';
+  var rate = correct / n;
+  return rate >= 0.8 ? 'GOOD' : rate >= 0.5 ? 'PRACTICE' : 'REVIEW';
+}
+
+/**
+ * 진단 문항 고르기: 단원마다 돌아가며 1문항씩(쉬운 것부터), 최대 DIAG_MAX. 결과는 단계 → 단원 순.
+ * rnd: 0~1 난수 함수(예시 데이터는 고정 씨앗을 쓴다)
+ */
+function pickDiagItems_(pool, stages, rnd) {
+  rnd = rnd || Math.random;
+  var groups = {}, order = [], first = {};
+  pool.forEach(function (r) {
+    var k = unitOf_(r);
+    if (!groups[k]) { groups[k] = []; first[k] = order.length; order.push(k); }
+    groups[k].push(r);
+  });
+  order.sort(function (a, b) {
+    var sa = Math.min.apply(null, groups[a].map(function (r) { return stageIdx_(stages, r.stage); }));
+    var sb = Math.min.apply(null, groups[b].map(function (r) { return stageIdx_(stages, r.stage); }));
+    return sa - sb || first[a] - first[b];
+  });
+  order.forEach(function (k) {
+    var g = groups[k].map(function (r) { return { r: r, x: rnd() }; });
+    g.sort(function (a, b) { return (Number(a.r.difficulty) - Number(b.r.difficulty)) || (a.x - b.x); });
+    groups[k] = g.map(function (o) { return o.r; });
+  });
+  var picked = [], round = 0, more = true;
+  while (picked.length < DIAG_MAX && more) {
+    more = false;
+    for (var i = 0; i < order.length && picked.length < DIAG_MAX; i++) {
+      var g = groups[order[i]];
+      if (g.length > round) { picked.push({ r: g[round], u: i }); more = true; }
+    }
+    round++;
+  }
+  picked.sort(function (a, b) { return a.u - b.u; });
+  return picked.map(function (o) { return o.r; });
+}
+
+/** 채점된 진단 문항 → 단원·단계별 상태와 추천 */
+function diagResult_(entries, stages) {
+  var units = {}, uorder = [], st = {}, correct = 0;
+  entries.forEach(function (e) {
+    var k = unitOf_(e.r);
+    if (!units[k]) { units[k] = { unit: k, stage: e.r.stage || '', prereq: e.r.prereq || '', n: 0, correct: 0 }; uorder.push(k); }
+    units[k].n++;
+    var sk = e.r.stage || '';
+    if (!st[sk]) st[sk] = { stage: sk, n: 0, correct: 0 };
+    st[sk].n++;
+    if (e.correct) { units[k].correct++; st[sk].correct++; correct++; }
+    if (!units[k].prereq && e.r.prereq) units[k].prereq = e.r.prereq;
+  });
+  var ulist = uorder.map(function (k) { var u = units[k]; u.level = levelOf_(u.correct, u.n); return u; });
+  var slist = Object.keys(st).map(function (k) { var s = st[k]; s.level = levelOf_(s.correct, s.n); return s; })
+    .sort(function (a, b) { return stageIdx_(stages, a.stage) - stageIdx_(stages, b.stage); });
+  // 추천: '다시 살펴보기' 단원을 낮은 단계부터, 그다음 '조금 더 연습'
+  var rec = ulist.filter(function (u) { return u.level === 'REVIEW'; }).concat(ulist.filter(function (u) { return u.level === 'PRACTICE'; }))
+    .slice(0, 3).map(function (u) { return u.unit; });
+  return { total: entries.length, correct: correct, units: ulist, stages: slist, recommend: rec };
+}
+
+def_('self.overview', { roles: ['STUDENT'] }, function (ctx) {
+  var u = ctx.user;
+  requireStudent_(u);
+  var subs = studentSubjects_(u), best = latestItems_();
+  var atts = myAttempts_(u.student_code);
+  var last = lastByItem_(atts);
+  var tests = tbl_('SelfTests').rows.filter(function (t) { return t.student_code === u.student_code; });
+  var done = tests.filter(function (t) { return t.status === 'DONE'; }).sort(function (a, b) { return a.finished_at < b.finished_at ? 1 : -1; });
+  var recommend = [], seenRec = {};
+  function addRec(sid, unit, stage, reason, prereq) {
+    var k = sid + '|' + unit;
+    if (seenRec[k] || recommend.length >= 4) return;
+    seenRec[k] = 1;
+    recommend.push({ subject_id: sid, subject_name: subs[sid] ? subs[sid].name : '', unit: unit, stage: stage || '', prereq: prereq || '', reason: reason });
+  }
+  var subjects = Object.keys(subs).map(function (sid) {
+    var s = subs[sid], pool = practicePool_(sid, best), units = {};
+    pool.forEach(function (r) {
+      var k = unitOf_(r);
+      var x = units[k] || (units[k] = { unit: k, ord: Object.keys(units).length, stage: r.stage || '', prereq: r.prereq || '', total: 0, tried: 0, mastered: 0, attempts: 0, correct: 0 });
+      x.total++;
+      if (stageIdx_(s.stages, r.stage) < stageIdx_(s.stages, x.stage)) x.stage = r.stage;
+      var l = last[r.item_id];
+      if (l) { x.tried++; if (isTrue_(l.is_correct)) x.mastered++; }
+    });
+    atts.forEach(function (a) {
+      var r = best[a.item_id];
+      if (!r || r.subject_id !== sid || !units[unitOf_(r)]) return;
+      units[unitOf_(r)].attempts++;
+      if (isTrue_(a.is_correct)) units[unitOf_(r)].correct++;
+    });
+    var ulist = Object.keys(units).map(function (k) { return units[k]; })
+      .sort(function (a, b) { return stageIdx_(s.stages, a.stage) - stageIdx_(s.stages, b.stage) || a.ord - b.ord; });
+    var open = tests.filter(function (t) { return t.subject_id === sid && t.status === 'OPEN'; })[0];
+    var latest = done.filter(function (t) { return t.subject_id === sid; })[0];
+    if (latest) {
+      var res = parseJson_(latest.result_json, {});
+      (res.units || []).filter(function (x) { return x.level === 'REVIEW'; }).concat((res.units || []).filter(function (x) { return x.level === 'PRACTICE'; }))
+        .forEach(function (x) { if (units[x.unit]) addRec(sid, x.unit, x.stage, '최근 진단', x.prereq); });
+    }
+    ulist.forEach(function (x) { if (x.attempts >= 3 && x.correct / x.attempts < 0.6) addRec(sid, x.unit, x.stage, '연습 정답률', x.prereq); });
+    return {
+      subject_id: sid, name: s.name, class_title: s.class_title, stages: s.stages, units: ulist, item_count: pool.length,
+      wrong_count: pool.filter(function (r) { var l = last[r.item_id]; return l && !isTrue_(l.is_correct); }).length,
+      open_test: open ? open.test_id : '', last_diag_at: latest ? latest.finished_at : ''
+    };
+  });
+  // 최근 14일
+  var today = todaySeoul_(), days = [], dayIdx = {};
+  for (var i = 13; i >= 0; i--) { var d = daysAgoDate_(i); dayIdx[d] = days.length; days.push({ date: d, n: 0, correct: 0 }); }
+  var activeDays = {}, selfSolved = 0, hintSolved = 0, correctAll = 0;
+  atts.forEach(function (a) {
+    var d = seoulDate_(a.created_at);
+    activeDays[d] = 1;
+    if (dayIdx[d] !== undefined) { days[dayIdx[d]].n++; if (isTrue_(a.is_correct)) days[dayIdx[d]].correct++; }
+    if (isTrue_(a.is_correct)) { correctAll++; if (Number(a.hint_level) > 0) hintSolved++; else selfSolved++; }
+  });
+  var streak = 0;
+  for (var k = activeDays[today] ? 0 : 1; k < 400; k++) { if (activeDays[daysAgoDate_(k)]) streak++; else break; }
+  var sname = {};
+  Object.keys(subs).forEach(function (sid) { sname[sid] = subs[sid].name; });
+  return {
+    subjects: subjects,
+    stats: { total: atts.length, correct: correctAll, self_solved: selfSolved, hint_solved: hintSolved, streak: streak,
+      today: days[13].n, last14: days.reduce(function (m, x) { return m + x.n; }, 0), days: days },
+    recommend: recommend,
+    diagnoses: done.slice(0, 20).map(function (t) {
+      var r = parseJson_(t.result_json, {});
+      return { test_id: t.test_id, subject_id: t.subject_id, subject_name: sname[t.subject_id] || '', finished_at: t.finished_at, total: r.total || 0, correct: r.correct || 0 };
+    })
+  };
+});
+
+/** 다음 연습 문항: 아직 안 푼 것 → 틀린 것 → 힌트로 맞힌 것 → 스스로 맞힌 것 순. 같은 순위면 쉬운 것부터, 그 안에서는 무작위 */
+def_('self.next', { roles: ['STUDENT'] }, function (ctx) {
+  var u = ctx.user, p = ctx.payload;
+  requireStudent_(u);
+  var s = requireMySubject_(u, p.subject_id);
+  var mode = ['mix', 'unit', 'wrong'].indexOf(p.mode) >= 0 ? p.mode : 'mix';
+  var unit = str_(p.unit, 60, '단원');
+  var pool = practicePool_(s.subject_id);
+  if (mode === 'unit') pool = pool.filter(function (r) { return unitOf_(r) === unit; });
+  var last = lastByItem_(myAttempts_(u.student_code));
+  if (mode === 'wrong') pool = pool.filter(function (r) { var l = last[r.item_id]; return l && !isTrue_(l.is_correct); });
+  var mastered = pool.filter(function (r) { var l = last[r.item_id]; return l && isTrue_(l.is_correct); }).length;
+  if (!pool.length) return { item: null, reason: mode === 'wrong' ? 'NO_WRONG' : 'EMPTY', pool: 0, mastered: 0 };
+  var skip = {};
+  (Array.isArray(p.skip) ? p.skip : []).slice(-60).forEach(function (id) { skip[String(id)] = 1; });
+  var cand = pool.filter(function (r) { return !skip[r.item_id]; });
+  var recycled = false;
+  if (!cand.length) { cand = pool; recycled = true; }
+  function score(r) {
+    var l = last[r.item_id];
+    if (!l) return 0;
+    if (!isTrue_(l.is_correct)) return 1;
+    return Number(l.hint_level) > 0 ? 2 : 3;
+  }
+  var scored = cand.map(function (r) { return { r: r, s: score(r) * 10 + (Number(r.difficulty) || 1), x: Math.random() }; });
+  scored.sort(function (a, b) { return (a.s - b.s) || (a.x - b.x); });
+  var r = scored[0].r, l = last[r.item_id];
+  return { item: studentItemView_(r), pool: pool.length, mastered: mastered, recycled: recycled,
+    seen: l ? (isTrue_(l.is_correct) ? 'CORRECT' : 'WRONG') : '' };
+});
+
+/** 힌트는 요청할 때 한 단계씩. 사용 단계는 서버가 기억했다가 제출 때 기록한다. */
+def_('self.hint', { roles: ['STUDENT'] }, function (ctx) {
+  var u = ctx.user, p = ctx.payload;
+  requireStudent_(u);
+  var r = itemRowAt_(req_(p.item_id, 40, '문항'), p.version);
+  if (!r || r.status !== 'PUBLISHED') throw err_('NOT_FOUND', '문항을 찾을 수 없습니다.');
+  requireMySubject_(u, r.subject_id);
+  var hints = parseJson_(r.hints_json, []);
+  var level = intOr_(p.level, 1, 1, 2);
+  if (level > hints.length) throw err_('INVALID', '이 문항에는 힌트가 ' + hints.length + '개 있습니다.');
+  var c = CacheService.getScriptCache(), key = 'hl:' + u.student_code + ':' + r.item_id;
+  if (Number(c.get(key) || 0) < level) c.put(key, String(level), 3600);
+  return { level: level, hint: hints[level - 1], hints_count: hints.length };
+});
+
+def_('self.submit', { roles: ['STUDENT'], lock: true }, function (ctx) {
+  var u = ctx.user, p = ctx.payload;
+  requireStudent_(u);
+  var ce = req_(p.client_event_id, 64, '이벤트 ID');
+  var r = itemRowAt_(req_(p.item_id, 40, '문항'), p.version);
+  if (!r || r.type === 'ESSAY') throw err_('NOT_FOUND', '문항을 찾을 수 없습니다.');
+  var s = requireMySubject_(u, r.subject_id);
+  var atts = myAttempts_(u.student_code);
+  var dup = atts.filter(function (a) { return a.client_event_id === ce; })[0];
+  var out = function (row, g) {
+    return { is_correct: isTrue_(row.is_correct), note: (g && g.note) || '', answer: answerDisplay_(r), explanation: r.explanation || '',
+      hint_level: Number(row.hint_level) || 0, attempt_no: Number(row.attempt_no) || 1, duplicate: !g };
+  };
+  if (dup) return out(dup, null);   // 재전송: 처음 결과를 그대로
+  if (r.status !== 'PUBLISHED') throw err_('INVALID', '지금은 풀 수 없는 문항입니다.');
+  var resp = str_(p.response, 500, '답');
+  var g = gradeItem_(r, resp);
+  if (g.empty) throw err_('INVALID', '답을 입력해 주세요.');
+  var hints = parseJson_(r.hints_json, []);
+  var c = CacheService.getScriptCache(), key = 'hl:' + u.student_code + ':' + r.item_id;
+  var hl = Math.min(hints.length, Math.max(Number(c.get(key) || 0), intOr_(p.hint_level, 0, 0, 2)));
+  c.remove(key);
+  var no = atts.filter(function (a) { return a.item_id === r.item_id; }).length + 1;
+  var row = { attempt_id: newId_('AT'), client_event_id: ce, activity_id: SELF_ACT, class_id: s.class_id, student_code: u.student_code,
+    item_id: r.item_id, item_version: String(r.version), variant_json: '', attempt_no: String(no), response: resp,
+    is_correct: g.correct ? 'TRUE' : 'FALSE', review_status: 'AUTO', feedback: '', hint_level: String(hl), error_tag: '',
+    seconds: String(intOr_(p.seconds, 0, 0, 36000)), sim_summary_json: '', created_at: nowIso_() };
+  addRows_('Attempts', [row]);
+  return out(row, g);
+});
+
+function testRowOrThrow_(user, testId) {
+  var t = findRow_(tbl_('SelfTests'), function (x) { return x.test_id === testId; });
+  if (!t || t.student_code !== user.student_code) throw err_('NOT_FOUND', '진단을 찾을 수 없습니다.');
+  return t;
+}
+function testItems_(t) {
+  return parseJson_(t.item_refs_json, []).map(function (ref) { return itemRowAt_(ref.id, ref.v); }).filter(Boolean);
+}
+function diagOpenOut_(t, sname) {
+  return { test_id: t.test_id, status: t.status, subject_id: t.subject_id, subject_name: sname, started_at: t.started_at,
+    items: testItems_(t).map(studentItemView_) };
+}
+
+/** 진단 결과(끝난 뒤): 단원별 상태 + 지난 진단과 비교 + 문항별 돌아보기(이때 정답·해설을 보낸다) */
+function diagReport_(t, user) {
+  var sm = subjectsMap_();
+  var res = parseJson_(t.result_json, {});
+  var prev = tbl_('SelfTests').rows.filter(function (x) {
+    return x.student_code === user.student_code && x.subject_id === t.subject_id && x.status === 'DONE' && x.finished_at < t.finished_at;
+  }).sort(function (a, b) { return a.finished_at < b.finished_at ? 1 : -1; })[0];
+  var prevRes = prev ? parseJson_(prev.result_json, {}) : null;
+  var prevUnit = {};
+  if (prevRes) (prevRes.units || []).forEach(function (x) { prevUnit[x.unit] = x; });
+  var myAt = {};
+  tbl_('Attempts').rows.forEach(function (a) { if (a.activity_id === t.test_id && a.student_code === user.student_code) myAt[a.item_id] = a; });
+  var review = testItems_(t).map(function (r, i) {
+    var a = myAt[r.item_id] || {};
+    return { no: i + 1, unit: unitOf_(r), type: r.type, stem: r.stem, choices: r.type === 'CHOICE' ? parseJson_(r.choices_json, []) : [],
+      response: responseDisplay_(r, a.response), is_correct: isTrue_(a.is_correct), answer: answerDisplay_(r), explanation: r.explanation || '' };
+  });
+  return {
+    test_id: t.test_id, status: t.status, subject_id: t.subject_id, subject_name: sm[t.subject_id] ? sm[t.subject_id].name : '',
+    started_at: t.started_at, finished_at: t.finished_at, total: res.total || 0, correct: res.correct || 0,
+    units: (res.units || []).map(function (x) {
+      var pu = prevUnit[x.unit];
+      var o = JSON.parse(JSON.stringify(x));
+      if (pu) { o.prev_level = pu.level; o.prev_rate = pu.n ? pu.correct / pu.n : 0; }
+      return o;
+    }),
+    stages: res.stages || [], recommend: res.recommend || [],
+    prev: prev ? { test_id: prev.test_id, finished_at: prev.finished_at, total: prevRes.total || 0, correct: prevRes.correct || 0 } : null,
+    review: review
+  };
+}
+
+def_('self.diag.start', { roles: ['STUDENT'], lock: true }, function (ctx) {
+  var u = ctx.user;
+  requireStudent_(u);
+  var s = requireMySubject_(u, ctx.payload.subject_id);
+  var open = findRow_(tbl_('SelfTests'), function (t) { return t.student_code === u.student_code && t.subject_id === s.subject_id && t.status === 'OPEN'; });
+  if (open) { var o = diagOpenOut_(open, s.name); o.resumed = true; return o; }
+  var pool = practicePool_(s.subject_id);
+  if (pool.length < 3) throw err_('INVALID', '진단할 문항이 아직 부족합니다. 선생님이 문항을 더 공개하면 할 수 있어요.');
+  var picked = pickDiagItems_(pool, s.stages);
+  var row = { test_id: newId_('T'), student_code: u.student_code, subject_id: s.subject_id, class_id: s.class_id, kind: 'DIAG',
+    item_refs_json: JSON.stringify(picked.map(function (r) { return { id: r.item_id, v: String(r.version) }; })),
+    status: 'OPEN', started_at: nowIso_(), finished_at: '', result_json: '' };
+  addRows_('SelfTests', [row]);
+  return diagOpenOut_(row, s.name);
+});
+
+def_('self.diag.get', { roles: ['STUDENT'] }, function (ctx) {
+  var u = ctx.user;
+  requireStudent_(u);
+  var t = testRowOrThrow_(u, req_(ctx.payload.test_id, 40, '진단'));
+  if (t.status === 'DONE') return diagReport_(t, u);
+  var sm = subjectsMap_();
+  return diagOpenOut_(t, sm[t.subject_id] ? sm[t.subject_id].name : '');
+});
+
+/** 진단 제출: 한 번에 모든 답을 보낸다(화면은 기기에 답을 저장해 새로 고침에도 이어 풀 수 있다) */
+def_('self.diag.submit', { roles: ['STUDENT'], lock: true }, function (ctx) {
+  var u = ctx.user, p = ctx.payload;
+  requireStudent_(u);
+  var t = testRowOrThrow_(u, req_(p.test_id, 40, '진단'));
+  if (t.status === 'DONE') return diagReport_(t, u);   // 재전송
+  var sm = subjectsMap_();
+  var stages = String((sm[t.subject_id] || {}).stage_labels || '').split('|').filter(String);
+  var answers = {};
+  (Array.isArray(p.answers) ? p.answers : []).slice(0, 50).forEach(function (a) {
+    a = a || {};
+    answers[String(a.item_id || '')] = { response: str_(a.response, 500, '답'), seconds: intOr_(a.seconds, 0, 0, 36000) };
+  });
+  var now = nowIso_(), rows = [], entries = [];
+  testItems_(t).forEach(function (r, i) {
+    var a = answers[r.item_id] || { response: '', seconds: 0 };
+    var g = gradeItem_(r, a.response);
+    entries.push({ r: r, correct: !!g.correct });
+    rows.push({ attempt_id: newId_('AT'), client_event_id: t.test_id + ':' + i, activity_id: t.test_id, class_id: t.class_id, student_code: u.student_code,
+      item_id: r.item_id, item_version: String(r.version), variant_json: '', attempt_no: '1', response: a.response,
+      is_correct: g.correct ? 'TRUE' : 'FALSE', review_status: 'AUTO', feedback: '', hint_level: '0', error_tag: '',
+      seconds: String(a.seconds), sim_summary_json: '', created_at: now });
+  });
+  addRows_('Attempts', rows);
+  var res = diagResult_(entries, stages);
+  updRow_('SelfTests', t, { status: 'DONE', finished_at: now, result_json: JSON.stringify(res) });
+  t.status = 'DONE'; t.finished_at = now; t.result_json = JSON.stringify(res);
+  return diagReport_(t, u);
+});
+
+/** 진단을 그만두기(문항을 새로 받고 싶을 때) */
+def_('self.diag.cancel', { roles: ['STUDENT'], lock: true }, function (ctx) {
+  var u = ctx.user;
+  requireStudent_(u);
+  var t = testRowOrThrow_(u, req_(ctx.payload.test_id, 40, '진단'));
+  if (t.status !== 'OPEN') throw err_('INVALID', '이미 끝난 진단입니다.');
+  updRow_('SelfTests', t, { status: 'CANCELLED', finished_at: nowIso_() });
+  return { ok: true };
+});
+
+/** 교사: 학급 학생의 자율 학습 현황(학생 코드 기준. 이름은 화면이 명단과 합친다) */
+def_('self.classSummary', { roles: ['SUPER', 'TEACHER'] }, function (ctx) {
+  var cls = requireClassTeacher_(ctx.user, ctx.payload.class_id);
+  var codes = rosterCodes_(cls.class_id), inClass = {};
+  codes.forEach(function (c) { inClass[c] = { code: c, n14: 0, correct14: 0, self14: 0, n_all: 0, last_at: '', diag: null }; });
+  var best = latestItems_(), since = daysAgoDate_(13);
+  var unitAgg = {};
+  tbl_('Attempts').rows.forEach(function (a) {
+    var s = inClass[a.student_code];
+    if (!s) return;
+    var r = best[a.item_id];
+    if (!r || r.subject_id !== cls.subject_id) return;
+    s.n_all++;
+    if (a.created_at > s.last_at) s.last_at = a.created_at;
+    if (seoulDate_(a.created_at) >= since) {
+      s.n14++;
+      if (isTrue_(a.is_correct)) { s.correct14++; if (!(Number(a.hint_level) > 0)) s.self14++; }
+      var k = unitOf_(r);
+      var ua = unitAgg[k] || (unitAgg[k] = { unit: k, stage: r.stage || '', n: 0, correct: 0, students: {} });
+      ua.n++; if (isTrue_(a.is_correct)) ua.correct++;
+      ua.students[a.student_code] = 1;
+    }
+  });
+  tbl_('SelfTests').rows.forEach(function (t) {
+    var s = inClass[t.student_code];
+    if (!s || t.status !== 'DONE' || t.subject_id !== cls.subject_id) return;
+    if (s.diag && s.diag.finished_at >= t.finished_at) return;
+    var r = parseJson_(t.result_json, {});
+    s.diag = { finished_at: t.finished_at, total: r.total || 0, correct: r.correct || 0,
+      review: (r.units || []).filter(function (x) { return x.level !== 'GOOD'; }).map(function (x) { return x.unit; }).slice(0, 3) };
+  });
+  var units = Object.keys(unitAgg).map(function (k) {
+    var x = unitAgg[k];
+    return { unit: x.unit, stage: x.stage, n: x.n, correct: x.correct, students: Object.keys(x.students).length };
+  }).sort(function (a, b) { return (a.correct / a.n) - (b.correct / b.n); });
+  var list = codes.map(function (c) { return inClass[c]; });
+  return {
+    class_id: cls.class_id, since: since,
+    active_students: list.filter(function (s) { return s.n14 > 0; }).length, total_students: list.length,
+    diag_students: list.filter(function (s) { return s.diag; }).length,
+    students: list, units: units
+  };
+});
+
+/** 교사: 지난 수업 기록(최근 끝난 수업 12회) — 신호 수, 지원 완료, 관찰한 학생 수, 다음 지원 1가지 */
+def_('session.history', { roles: ['SUPER', 'TEACHER'] }, function (ctx) {
+  var cls = requireClassTeacher_(ctx.user, ctx.payload.class_id);
+  var sess = tbl_('Sessions').rows.filter(function (r) { return r.class_id === cls.class_id && r.status === 'ENDED'; })
+    .sort(function (a, b) { return a.started_at < b.started_at ? 1 : -1; }).slice(0, 12);
+  var ids = {};
+  sess.forEach(function (s) { ids[s.session_id] = { G: 0, Y: 0, R: 0, resolved: 0, students: {}, tags: {} }; });
+  tbl_('Observations').rows.forEach(function (o) {
+    var x = ids[o.session_id];
+    if (!x || isTrue_(o.voided)) return;
+    if (x[o.signal] !== undefined) x[o.signal]++;
+    if (o.case_status === 'RESOLVED') x.resolved++;
+    x.students[o.student_code] = 1;
+    String(o.tags || '').split(' ').filter(String).forEach(function (t) { x.tags[t] = (x.tags[t] || 0) + 1; });
+  });
+  var rm = roleMap_(cls.class_id), refl = {};
+  tbl_('Comments').rows.forEach(function (c) {
+    if (!ids[c.session_id] || c.kind !== 'REFLECTION' || isTrue_(c.voided)) return;
+    (refl[c.session_id] = refl[c.session_id] || []).push({ body: c.body, role: rm[c.author_email.toLowerCase()] || '교사', mine: c.author_email.toLowerCase() === ctx.user.email });
+  });
+  var total = rosterCodes_(cls.class_id).length;
+  return {
+    total_students: total,
+    sessions: sess.map(function (s) {
+      var x = ids[s.session_id];
+      var tags = Object.keys(x.tags).sort(function (a, b) { return x.tags[b] - x.tags[a]; }).slice(0, 3);
+      return { session_id: s.session_id, date: String(s.date).slice(0, 10), period: s.period, started_at: s.started_at, ended_at: s.ended_at,
+        counts: { G: x.G, Y: x.Y, R: x.R }, resolved: x.resolved, observed: Object.keys(x.students).length, top_tags: tags, reflections: refl[s.session_id] || [] };
+    })
+  };
+});
+
 // ============================================================ [HOME]
 
 function myClasses_(user) {
@@ -1644,8 +2166,34 @@ def_('home', {}, function (ctx) {
   var data = { user: { email: u.email, name: u.name, role: u.role, student_code: u.role === 'STUDENT' ? u.student_code : '' }, classes: myClasses_(u) };
   if (u.role === 'STUDENT') data.classes.forEach(function (c) { delete c.layout; });
   if (u.role === 'SUPER') data.pending_count = tbl_('Accounts').rows.filter(function (r) { return r.status === 'PENDING'; }).length;
-  data.notices = [];
+  var mine = {};
+  data.classes.forEach(function (c) { mine[c.class_id] = c; });
+  data.notices = tbl_('Notices').rows.filter(function (n) { return mine[n.class_id] && n.active !== 'N'; })
+    .sort(function (a, b) { return a.created_at < b.created_at ? 1 : -1; }).slice(0, 5)
+    .map(function (n) { return { notice_id: n.notice_id, class_title: mine[n.class_id].title, title: n.title, body: n.body, created_at: n.created_at }; });
   data.today = todaySeoul_();
+  if (u.role === 'STUDENT' && u.student_code) {
+    var today = data.today, n = 0, c = 0;
+    tbl_('Attempts').rows.forEach(function (a) {
+      if (a.student_code !== u.student_code || seoulDate_(a.created_at) !== today) return;
+      n++; if (isTrue_(a.is_correct)) c++;
+    });
+    data.self = { today: n, today_correct: c };
+  } else {
+    // 다음 차시 약속: 담당 학급마다 가장 최근에 끝난 수업의 '다음 지원 1가지'
+    var lastSess = {};
+    tbl_('Sessions').rows.forEach(function (r) {
+      if (!mine[r.class_id] || r.status !== 'ENDED') return;
+      if (!lastSess[r.class_id] || lastSess[r.class_id].started_at < r.started_at) lastSess[r.class_id] = r;
+    });
+    var sid = {};
+    Object.keys(lastSess).forEach(function (k) { sid[lastSess[k].session_id] = lastSess[k]; });
+    data.promises = tbl_('Comments').rows.filter(function (cm) { return sid[cm.session_id] && cm.kind === 'REFLECTION' && !isTrue_(cm.voided); })
+      .map(function (cm) {
+        var se = sid[cm.session_id];
+        return { class_id: se.class_id, class_title: mine[se.class_id].title, date: String(se.date).slice(0, 10), body: cm.body, mine: cm.author_email.toLowerCase() === u.email };
+      }).slice(0, 8);
+  }
   return data;
 });
 
@@ -1656,7 +2204,7 @@ def_('diag', { roles: SUPER, lock: true }, function (ctx) {
   function add(name, ok, detail) { checks.push({ name: name, ok: ok, detail: detail }); }
   var ss = ss_();
   var missing = Object.keys(SCHEMA).filter(function (n) { return !ss.getSheetByName(n); });
-  add('시트 14개', missing.length === 0, missing.length ? '없음: ' + missing.join(', ') : Object.keys(SCHEMA).length + '개 확인');
+  add('시트 ' + Object.keys(SCHEMA).length + '개', missing.length === 0, missing.length ? '없음: ' + missing.join(', ') : Object.keys(SCHEMA).length + '개 확인');
 
   // 저장 왕복: 1/2, -3, =1+1, <img> 가 그대로 돌아오는가 (A9)
   var samples = ['1/2', '-3', '=1+1', '<img src=x onerror=alert(1)>', '+82', '@home', '007', 'TRUE'];
@@ -1700,52 +2248,396 @@ def_('diag', { roles: SUPER, lock: true }, function (ctx) {
 });
 
 // ============================================================ [DEMO]
+// 시험 모드용 예시 데이터: 이미 여러 차시 수업이 진행된 상태를 만든다.
+// 계정(교사 3 · 학생 30) · 학급 2(수학·영어) · 공개 문항 50여 개 · 지난 수업 약 20회(관찰·지원·다음 지원 1가지)
+// · 지난 활동 4개와 제출 · 학생별 자율 연습 기록 · 진단 결과(1~2회) · 공지.
+// 학생마다 강점·약점 단원이 달라서 진단·추천·현황 화면을 바로 시험해 볼 수 있다. 고정 씨앗이라 매번 같은 모양이 나온다.
 
 var DEMO_DOMAIN = '@demo.link';
 var DEMO_CLASS = 'DEMO-C1';
+var DEMO_CLASS2 = 'DEMO-C2';
+
+/** 고정 씨앗 난수(mulberry32) */
+function prng_(seed) {
+  var a = seed >>> 0;
+  return function () {
+    a = (a + 0x6D2B79F5) >>> 0;
+    var t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** [단원, 단계, 선수 개념, 난이도, 유형, 본문, 보기(객관식), 정답, 힌트들, 해설] */
+var DEMO_MATH = [
+  ['나눗셈', '초3~4', '곱셈구구', 1, 'NUMERIC', '56 ÷ 7 의 값을 구하세요.', null, '8', ['7단 곱셈구구를 떠올려 보세요.', '7 × □ = 56'], '7 × 8 = 56 이므로 56 ÷ 7 = 8'],
+  ['나눗셈', '초3~4', '곱셈구구', 1, 'CHOICE', '35 ÷ 5 의 값은?', ['5', '6', '7', '8'], '3', ['5단 곱셈구구'], '5 × 7 = 35'],
+  ['나눗셈', '초3~4', '똑같이 나누기', 2, 'NUMERIC', '사탕 24개를 4명에게 똑같이 나누어 주면 한 명은 몇 개를 받나요?', null, '6', ['24를 4묶음으로 나눠 보세요.', '24 ÷ 4'], '24 ÷ 4 = 6(개)'],
+  ['분수의 크기', '초3~4', '분수의 뜻', 1, 'CHOICE', '1/2과 크기가 같은 분수는?', ['2/4', '1/3', '2/3', '3/4'], '1', ['분모와 분자에 같은 수를 곱해 보세요.'], '1/2 = (1×2)/(2×2) = 2/4'],
+  ['분수의 크기', '초3~4', '단위분수', 2, 'CHOICE', '다음 중 가장 큰 분수는?', ['1/5', '1/3', '1/4', '1/6'], '2', ['분자가 1이면 분모가 작을수록 큽니다.'], '단위분수는 분모가 작을수록 크므로 1/3'],
+  ['분수의 크기', '초3~4', '약분', 2, 'NUMERIC', '3/6을 기약분수로 나타내세요.', null, '1/2', ['분모와 분자를 같은 수로 나눠 보세요.', '3으로 나누면?'], '3/6 = 1/2', true],
+  ['분수의 크기', '초3~4', '분모가 같은 분수', 1, 'NUMERIC', '2/7과 5/7 중 더 큰 분수를 쓰세요.', null, '5/7', ['분모가 같으면 분자를 비교합니다.'], '분자 5가 더 크므로 5/7'],
+  ['분수의 덧셈과 뺄셈', '초5~6', '통분', 2, 'NUMERIC', '1/2 + 1/3 을 계산하세요.', null, '5/6', ['분모를 6으로 통분해 보세요.', '3/6 + 2/6'], '3/6 + 2/6 = 5/6'],
+  ['분수의 덧셈과 뺄셈', '초5~6', '통분', 2, 'NUMERIC', '3/4 − 1/2 을 계산하세요.', null, '1/4', ['1/2을 분모 4로 바꾸면?'], '3/4 − 2/4 = 1/4'],
+  ['분수의 덧셈과 뺄셈', '초5~6', '통분', 2, 'NUMERIC', '2/3 + 1/6 을 계산하세요.', null, '5/6', ['2/3을 분모 6으로 바꾸면?', '4/6 + 1/6'], '4/6 + 1/6 = 5/6'],
+  ['분수의 덧셈과 뺄셈', '초5~6', '분모가 같은 덧셈', 1, 'CHOICE', '1/4 + 1/4 의 값은?', ['1/8', '1/2', '2/16', '1'], '2', ['분모는 그대로, 분자끼리 더합니다.'], '1/4 + 1/4 = 2/4 = 1/2'],
+  ['분수의 덧셈과 뺄셈', '초5~6', '약분', 3, 'NUMERIC', '5/6 − 1/3 을 기약분수로 나타내세요.', null, '1/2', ['1/3 = 2/6', '5/6 − 2/6 = 3/6, 약분하면?'], '5/6 − 2/6 = 3/6 = 1/2', true],
+  ['소수', '초5~6', '소수의 자리', 1, 'NUMERIC', '0.3 + 0.45 를 계산하세요.', null, '0.75', ['자릿수를 맞춰 세로로 써 보세요.'], '0.30 + 0.45 = 0.75'],
+  ['소수', '초5~6', '소수의 곱셈', 2, 'NUMERIC', '1.2 × 3 을 계산하세요.', null, '3.6', ['12 × 3 을 먼저 계산해 보세요.'], '12 × 3 = 36 → 3.6'],
+  ['소수', '초5~6', '분수와 소수', 2, 'CHOICE', '0.5와 크기가 같은 분수는?', ['1/5', '1/2', '5/100', '2/5'], '2', ['0.5 = 5/10'], '0.5 = 5/10 = 1/2'],
+  ['정수와 유리수의 덧셈', '중등', '수직선', 1, 'NUMERIC', '(+3) + (−5) 를 계산하세요.', null, '-2', ['수직선에서 +3에서 왼쪽으로 5칸 가 보세요.', '절댓값이 큰 쪽의 부호를 따릅니다.'], '부호가 다르면 절댓값의 차 5 − 3 = 2에 절댓값이 큰 쪽 부호(−)'],
+  ['정수와 유리수의 덧셈', '중등', '수직선', 1, 'NUMERIC', '(−7) + (+4) 를 계산하세요.', null, '-3', ['−7에서 오른쪽으로 4칸'], '7 − 4 = 3, 부호는 −'],
+  ['정수와 유리수의 덧셈', '중등', '부호가 같은 덧셈', 1, 'NUMERIC', '(−3) + (−4) 를 계산하세요.', null, '-7', ['부호가 같으면 절댓값을 더하고 부호는 그대로'], '3 + 4 = 7, 부호는 −'],
+  ['정수와 유리수의 덧셈', '중등', '수직선', 2, 'NUMERIC', '(−6) + (+2) 를 계산하세요.', null, '-4', ['절댓값이 큰 수는?'], '6 − 2 = 4, 부호는 −'],
+  ['정수와 유리수의 덧셈', '중등', '통분', 3, 'NUMERIC', '(−1/2) + (+1/3) 을 계산하세요.', null, '-1/6', ['분모를 6으로 통분해 보세요.', '(−3/6) + (+2/6)'], '(−3/6) + (+2/6) = −1/6'],
+  ['정수와 유리수의 덧셈', '중등', '통분', 2, 'NUMERIC', '(+1/4) + (−3/4) 를 계산하세요.', null, '-1/2|-2/4', ['분모가 같으니 분자끼리'], '(1 − 3)/4 = −2/4 = −1/2'],
+  ['정수와 유리수의 덧셈', '중등', '부호', 1, 'CHOICE', '(−2) + (+5) 의 값은?', ['+3', '−3', '+7', '−7'], '1', ['절댓값이 큰 +5의 부호를 따릅니다.'], '5 − 2 = 3, 부호는 +'],
+  ['정수와 유리수의 뺄셈', '중등', '덧셈으로 바꾸기', 2, 'NUMERIC', '(+2) − (+5) 를 계산하세요.', null, '-3', ['빼기를 반대 부호의 더하기로 바꿔 보세요.', '(+2) + (−5)'], '(+2) + (−5) = −3'],
+  ['정수와 유리수의 뺄셈', '중등', '덧셈으로 바꾸기', 2, 'NUMERIC', '(−4) − (−6) 를 계산하세요.', null, '2', ['−(−6) = +6'], '(−4) + (+6) = 2'],
+  ['정수와 유리수의 뺄셈', '중등', '덧셈으로 바꾸기', 2, 'NUMERIC', '(−1) − (+3) 을 계산하세요.', null, '-4', ['(−1) + (−3)'], '(−1) + (−3) = −4'],
+  ['정수와 유리수의 뺄셈', '중등', '통분', 3, 'NUMERIC', '(+1/2) − (−1/4) 를 계산하세요.', null, '3/4', ['(+1/2) + (+1/4)', '분모를 4로'], '2/4 + 1/4 = 3/4'],
+  ['수직선', '중등', '수직선', 1, 'NUMERIC', '−1과 0의 한가운데 있는 수를 쓰세요.', null, '-1/2|-0.5', ['−1과 0 사이를 반으로 나눠 보세요.'], '−1과 0의 가운데는 −1/2(= −0.5)'],
+  ['수직선', '중등', '음수', 1, 'CHOICE', '수직선에서 −3에 대한 설명으로 옳은 것은?', ['0보다 오른쪽에 있다', '0에서 왼쪽으로 3만큼 떨어져 있다', '−2보다 오른쪽에 있다', '+3과 같은 점이다'], '2', ['음수는 0의 어느 쪽에 있나요?'], '−3은 0에서 왼쪽으로 3만큼 떨어진 점'],
+  ['수직선', '중등', '수직선', 2, 'NUMERIC', '수직선에서 −2에서 오른쪽으로 5만큼 이동한 점이 나타내는 수는?', null, '3', ['−2 + 5'], '−2 + 5 = 3'],
+  ['일차방정식', '중등', '등식의 성질', 1, 'NUMERIC', 'x + 3 = 7 일 때 x의 값은?', null, '4', ['양변에서 3을 빼 보세요.'], 'x = 7 − 3 = 4'],
+  ['일차방정식', '중등', '등식의 성질', 2, 'NUMERIC', '2x − 1 = 5 일 때 x의 값은?', null, '3', ['먼저 −1을 이항하면?', '2x = 6'], '2x = 6, x = 3'],
+  ['일차방정식', '중등', '이항', 3, 'NUMERIC', '3x + 2 = −7 일 때 x의 값은?', null, '-3', ['+2를 이항하면 부호가 바뀝니다.', '3x = −9'], '3x = −9, x = −3'],
+  ['일차방정식', '중등', '등식의 성질', 1, 'CHOICE', 'x − 4 = 2 를 풀 때 가장 먼저 할 일로 알맞은 것은?', ['양변에 4를 더한다', '양변에서 4를 뺀다', '양변에 2를 곱한다', '양변을 4로 나눈다'], '1', ['x 옆의 −4를 없애려면?'], '양변에 4를 더하면 x = 6'],
+  ['일차방정식', '중등', '등식의 성질', 2, 'TEXT', '등식의 양변에 같은 수를 더하거나 빼도 등식이 성립한다. 이것을 무엇이라고 하나요?', null, '등식의 성질|등식의성질', ['‘등식의 ○○’'], '등식의 성질']
+];
+var DEMO_ENG = [
+  ['어휘', '초5~6', '', 1, 'CHOICE', 'apple의 뜻으로 알맞은 것은?', ['사과', '바나나', '포도', '딸기'], '1', ['빨갛고 둥근 과일'], 'apple = 사과'],
+  ['어휘', '초5~6', '', 1, 'TEXT', '‘학교’를 영어로 쓰세요.', null, 'school', ['s로 시작합니다.'], 'school'],
+  ['어휘', '초5~6', '반대말', 2, 'TEXT', 'big의 반대말을 쓰세요.', null, 'small|little', ['크기가 작은'], 'big ↔ small'],
+  ['어휘', '초5~6', '', 1, 'CHOICE', 'library의 뜻으로 알맞은 것은?', ['도서관', '병원', '식당', '공원'], '1', ['책을 빌리는 곳'], 'library = 도서관'],
+  ['be동사', '초5~6', '주어와 be동사', 1, 'CHOICE', 'She ___ a student.', ['am', 'is', 'are', 'be'], '2', ['She는 3인칭 단수'], 'She is a student.'],
+  ['be동사', '초5~6', '주어와 be동사', 1, 'CHOICE', 'They ___ happy.', ['am', 'is', 'are', 'be'], '3', ['They는 복수'], 'They are happy.'],
+  ['be동사', '초5~6', '주어와 be동사', 1, 'TEXT', 'I ___ hungry. 빈칸에 알맞은 be동사를 쓰세요.', null, 'am', ['I와 짝인 be동사'], 'I am hungry.'],
+  ['일반동사 현재형', '중등', '3인칭 단수', 2, 'CHOICE', 'He ___ soccer every day.', ['play', 'plays', 'playing', 'played'], '2', ['He는 3인칭 단수, 현재'], 'He plays soccer every day.'],
+  ['일반동사 현재형', '중등', '3인칭 단수', 2, 'TEXT', 'She (go) to school by bus. 괄호 안의 동사를 알맞은 형태로 쓰세요.', null, 'goes', ['go는 -es를 붙입니다.'], 'She goes to school by bus.'],
+  ['일반동사 현재형', '중등', '의문문', 2, 'CHOICE', 'Do you like music? 에 대한 대답으로 알맞은 것은?', ['Yes, I do.', 'Yes, I am.', 'No, I’m not.', 'Yes, you do.'], '1', ['Do로 물으면 do로 답합니다.'], 'Yes, I do.'],
+  ['어순', '중등', '부사의 위치', 2, 'CHOICE', '자연스러운 문장은?', ['I like very much pizza.', 'I like pizza very much.', 'Very much I like pizza.', 'Pizza I very much like.'], '2', ['very much는 문장 끝에'], 'I like pizza very much.'],
+  ['어순', '중등', '의문문', 2, 'CHOICE', 'Where ___ you live?', ['do', 'does', 'are', 'is'], '1', ['you + 일반동사 의문문'], 'Where do you live?'],
+  ['어순', '중등', '인사 표현', 1, 'TEXT', 'Thank you. 에 대한 대답: You’re ______.', null, 'welcome', ['w로 시작'], 'You’re welcome.']
+];
+var DEMO_UNIT_TAG = { '정수와 유리수의 덧셈': '#부호혼동', '정수와 유리수의 뺄셈': '#부호혼동', '수직선': '#부호혼동', '분수의 덧셈과 뺄셈': '#통분지연',
+  '분수의 크기': '#선수개념', '일차방정식': '#이항실수', '어휘': '#어휘모름', 'be동사': '#어순혼동', '일반동사 현재형': '#어순혼동', '어순': '#어순혼동' };
+var DEMO_MEMOS = ['수직선 그리며 다시 시도', '짝 설명 듣고 해결', '손을 들까 망설임', '부호 규칙 카드 다시 확인', '예제 따라 하며 스스로 해결', '통분 단계에서 멈춤', '교구로 확인 후 진행', '질문 후 바로 이어서 풂'];
+var DEMO_SUPPORT = ['개별 설명', '교구 사용', '짝 활동', '힌트 카드', '예제 다시 보기'];
+
+function demoItems_(rows, subjectId, prefix, author, created) {
+  return rows.map(function (d, i) {
+    var nn = (i < 9 ? '0' : '') + (i + 1);
+    return { item_id: 'DEMO-' + prefix + nn, version: '1', subject_id: subjectId, unit: d[0], prereq: d[2], stage: d[1], difficulty: String(d[3]), type: d[4],
+      stem: d[5], image_file_id: '', alt_text: '', choices_json: JSON.stringify(d[6] || []), answer: d[7], require_reduced: d[10] ? 'Y' : 'N',
+      hints_json: JSON.stringify(d[8] || []), explanation: d[9] || '', twin_json: '', source: '예시(자체 제작)', status: 'PUBLISHED', author: author, created_at: created };
+  });
+}
+
+/** 학생의 오답처럼 보이는 응답 */
+function demoWrong_(r, rnd) {
+  if (r.type === 'CHOICE') {
+    var n = parseJson_(r.choices_json, []).length, k;
+    do { k = 1 + Math.floor(rnd() * n); } while (String(k) === r.answer);
+    return String(k);
+  }
+  if (r.type === 'NUMERIC') {
+    var a = String(r.answer).split('|')[0];
+    if (a.charAt(0) === '-') return a.slice(1);              // 부호 혼동
+    if (a.indexOf('/') > 0) { var p = a.split('/'); return p[0] + '/' + (Number(p[1]) + 1); }
+    return String(Number(a) + (rnd() < 0.5 ? 1 : -1));
+  }
+  var w = ['sckool', 'big', 'is', 'go', 'welcom', '모르겠음', '등식'];
+  return w[Math.floor(rnd() * w.length)];
+}
+function demoRight_(r) { return r.type === 'CHOICE' ? r.answer : String(r.answer).split('|')[0]; }
 
 def_('seedDemo', { roles: SUPER, lock: true }, function (ctx) {
   if (findRow_(tbl_('Classes'), function (c) { return c.class_id === DEMO_CLASS; })) {
     throw err_('EXISTS', '예시 데이터가 이미 있습니다. 먼저 지운 뒤 다시 만드세요.');
   }
-  var subj = findRow_(tbl_('Subjects'), function (s) { return s.name === '수학'; });
-  var subjectId;
-  if (subj) subjectId = subj.subject_id;
-  else {
-    subjectId = newId_('SUB');
-    addRows_('Subjects', [{ subject_id: subjectId, name: '수학', stage_labels: '초3~4|초5~6|중등', tags_json: JSON.stringify(DEFAULT_SUBJECTS[0][2].concat(COMMON_TAGS)), active: 'Y', created_at: nowIso_() }]);
+  var testPw = typeof ctx.payload.test_password === 'string' ? ctx.payload.test_password : '';
+  if (testPw) validPw_(testPw);
+  var rnd = prng_(20260302);
+  var now = nowIso_(), today = todaySeoul_();
+  function subjectIdFor(name, idx) {
+    var s = findRow_(tbl_('Subjects'), function (x) { return x.name === name; });
+    if (s) return s.subject_id;
+    var id = newId_('SUB');
+    addRows_('Subjects', [{ subject_id: id, name: name, stage_labels: '초3~4|초5~6|중등', tags_json: JSON.stringify(DEFAULT_SUBJECTS[idx][2].concat(COMMON_TAGS)), active: 'Y', created_at: now }]);
+    return id;
   }
-  addRows_('Classes', [{ class_id: DEMO_CLASS, year: String(new Date().getFullYear()), grade: '1', class_no: '1', subject_id: subjectId,
-    title: '[예시] 1학년 1반 수학', seat_layout_json: JSON.stringify({ cols: 6, rows: 5 }), active: 'Y', created_at: nowIso_() }]);
+  var mathId = subjectIdFor('수학', 0), engId = subjectIdFor('영어', 2);
+  /** n일 전 서울 시각 hh:mm → ISO */
+  function at(daysAgo, hh, mm) {
+    var d = daysAgoDate_(daysAgo);
+    return new Date(d + 'T' + (hh < 10 ? '0' : '') + hh + ':' + (mm < 10 ? '0' : '') + mm + ':00+09:00').toISOString();
+  }
+  function addSec(iso, sec) { return new Date(new Date(iso).getTime() + sec * 1000).toISOString(); }
+  function weekday(daysAgo) { return new Date(daysAgoDate_(daysAgo) + 'T12:00:00+09:00').getUTCDay(); }
+  var startDate = daysAgoDate_(70);
+
+  // ---- 학급
+  addRows_('Classes', [
+    { class_id: DEMO_CLASS, year: String(new Date().getFullYear()), grade: '1', class_no: '1', subject_id: mathId, title: '[예시] 1학년 1반 수학',
+      seat_layout_json: JSON.stringify({ cols: 6, rows: 5 }), active: 'Y', created_at: at(70, 9, 0) },
+    { class_id: DEMO_CLASS2, year: String(new Date().getFullYear()), grade: '1', class_no: '1', subject_id: engId, title: '[예시] 1학년 1반 영어',
+      seat_layout_json: JSON.stringify({ cols: 6, rows: 5 }), active: 'Y', created_at: at(70, 9, 5) }
+  ]);
+
+  // ---- 계정 · 구성원
   var existing = {};
   tbl_('Accounts').rows.forEach(function (a) { existing[a.email.toLowerCase()] = 1; if (a.student_code) existing[a.student_code] = 1; });
-  var accts = [], mems = [], creds = [];
-  var today = todaySeoul_(), now = nowIso_();
-  function acct(email, name, role, withTemp) {
+  var accts = [], mems = [], creds = [], shared = testPw ? makePw_(testPw) : null;
+  function acct(email, name, role, loginable) {
     var code = '';
     if (role === 'STUDENT') { do { code = 'S' + rand_(5, 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'); } while (existing[code]); existing[code] = 1; }
-    var temp = withTemp ? newTemp_() : '';
+    var temp = !shared && loginable ? newTemp_() : '';
     if (!existing[email]) {
       accts.push({ email: email, name: name, role: role, status: 'APPROVED', student_code: code, temp_pw: temp, temp_expires: temp ? tempExpiry_() : '',
-        created_at: now, approved_by: ctx.user.email, approved_at: now, fail_count: '0', token_ver: '1', source: 'demo' });
+        pw_salt: shared ? shared.pw_salt : '', pw_hash: shared ? shared.pw_hash : '',
+        created_at: at(70, 9, 0), approved_by: ctx.user.email, approved_at: at(70, 9, 0), fail_count: '0', token_ver: '1', source: 'demo' });
     }
-    if (temp) creds.push({ email: email, name: name, role: role, temp_pw: temp });
+    if (loginable) creds.push({ email: email, name: name, role: role, temp_pw: temp, password: shared ? testPw : '' });
+    return code;
   }
-  acct('teacher1' + DEMO_DOMAIN, '예시 담당교사', 'TEACHER', true);
-  acct('teacher2' + DEMO_DOMAIN, '예시 협력교사', 'TEACHER', true);
-  mems.push({ member_id: newId_('M'), class_id: DEMO_CLASS, email: 'teacher1' + DEMO_DOMAIN, member_role: 'TEACHER', class_role: '담당교사', start_date: today, created_at: now });
-  mems.push({ member_id: newId_('M'), class_id: DEMO_CLASS, email: 'teacher2' + DEMO_DOMAIN, member_role: 'TEACHER', class_role: '협력교사', start_date: today, created_at: now });
+  function mem(classId, email, classRole, r, c) {
+    mems.push({ member_id: newId_('M'), class_id: classId, email: email, member_role: classRole === '학생' ? 'STUDENT' : 'TEACHER', class_role: classRole,
+      seat_row: r ? String(r) : '', seat_col: c ? String(c) : '', start_date: startDate, created_at: at(70, 9, 0) });
+  }
+  var T1 = 'teacher1' + DEMO_DOMAIN, T2 = 'teacher2' + DEMO_DOMAIN, T3 = 'teacher3' + DEMO_DOMAIN;
+  acct(T1, '예시 담당교사', 'TEACHER', true);
+  acct(T2, '예시 협력교사', 'TEACHER', true);
+  acct(T3, '예시 영어교사', 'TEACHER', true);
+  mem(DEMO_CLASS, T1, '담당교사'); mem(DEMO_CLASS, T2, '협력교사');
+  mem(DEMO_CLASS2, T3, '담당교사'); mem(DEMO_CLASS2, T2, '협력교사');
+  var students = [];
+  var mathUnits = ['나눗셈', '분수의 크기', '분수의 덧셈과 뺄셈', '소수', '정수와 유리수의 덧셈', '정수와 유리수의 뺄셈', '수직선', '일차방정식'];
+  var engUnits = ['어휘', 'be동사', '일반동사 현재형', '어순'];
   for (var i = 1; i <= 30; i++) {
-    var nn = (i < 10 ? '0' : '') + i;
-    var email = 'student' + nn + DEMO_DOMAIN;
-    acct(email, '예시학생' + nn, 'STUDENT', i === 1);
-    mems.push({ member_id: newId_('M'), class_id: DEMO_CLASS, email: email, member_role: 'STUDENT', class_role: '학생',
-      seat_row: String(Math.floor((i - 1) / 6) + 1), seat_col: String(((i - 1) % 6) + 1), start_date: today, created_at: now });
+    var nn = (i < 10 ? '0' : '') + i, email = 'student' + nn + DEMO_DOMAIN;
+    var code = acct(email, '예시학생' + nn, 'STUDENT', shared ? true : i <= 3);
+    var r0 = Math.floor((i - 1) / 6) + 1, c0 = ((i - 1) % 6) + 1;
+    mem(DEMO_CLASS, email, '학생', r0, c0);
+    mem(DEMO_CLASS2, email, '학생', r0, ((c0 + 2) % 6) + 1);   // 영어 시간에는 자리가 다르다
+    // 학생 특성: 기본 이해도 · 약점 단원 1~2개 · 자율 학습 활발한 정도
+    var st = { code: code, email: email, base: 0.42 + 0.46 * rnd(), active: 0.15 + 0.85 * rnd(), weak: {} };
+    st.weak[mathUnits[2 + Math.floor(rnd() * 6)]] = 1;
+    if (rnd() < 0.5) st.weak[mathUnits[Math.floor(rnd() * mathUnits.length)]] = 1;
+    st.weak[engUnits[Math.floor(rnd() * engUnits.length)]] = 1;
+    if (i === 1) { st.base = 0.6; st.active = 0.95; st.weak = { '정수와 유리수의 덧셈': 1, '분수의 덧셈과 뺄셈': 1, '어순': 1 }; }
+    if (i === 2) { st.base = 0.85; st.active = 0.7; st.weak = { '일차방정식': 1, 'be동사': 1 }; }
+    if (i === 3) { st.base = 0.45; st.active = 0.4; st.weak = { '분수의 크기': 1, '정수와 유리수의 뺄셈': 1, '어휘': 1 }; }
+    st.weakTag = DEMO_UNIT_TAG[Object.keys(st.weak)[0]] || '#선수개념';
+    students.push(st);
   }
   addRows_('Accounts', accts);
   addRows_('Members', mems);
-  audit_(ctx.user.email, 'seedDemo', DEMO_CLASS, 'accounts=' + accts.length);
-  return { class_id: DEMO_CLASS, students: 30, credentials: creds };
+  if (ctx.payload.minimal === true) {   // 계정·학급만(기록 없음) — 빈 학급에서 시작하는 시험용
+    audit_(ctx.user.email, 'seedDemo', DEMO_CLASS + ',' + DEMO_CLASS2, 'minimal,accounts=' + accts.length);
+    return { class_id: DEMO_CLASS, class_ids: [DEMO_CLASS, DEMO_CLASS2], students: 30, credentials: creds, test_password: !!shared, counts: { classes: 2 } };
+  }
+  /** 그 시점의 정답 확률: 기본 이해도 + 시간이 지나며 조금씩 오름 − 약점 단원 − 난이도 */
+  function pOk(st, r, daysAgo, hint) {
+    var p = st.base + (60 - daysAgo) * 0.003 - (st.weak[r.unit] ? 0.3 : 0) - (Number(r.difficulty) - 2) * 0.1 + (hint ? 0.2 * hint : 0);
+    return Math.max(0.05, Math.min(0.97, p));
+  }
+
+  // ---- 문항(공개 47 + 초안·서술·고친 판 예시)
+  var mItems = demoItems_(DEMO_MATH, mathId, 'M', T1, at(65, 16, 0));
+  var eItems = demoItems_(DEMO_ENG, engId, 'E', T3, at(65, 16, 30));
+  var extra = [
+    { item_id: 'DEMO-M90', version: '1', subject_id: mathId, unit: '정수와 유리수의 덧셈', prereq: '수직선', stage: '중등', difficulty: '3', type: 'ESSAY',
+      stem: '(−3) + (+5)의 계산 과정을 수직선을 이용해 설명하세요.', image_file_id: '', alt_text: '', choices_json: '[]', answer: '', require_reduced: 'N',
+      hints_json: '[]', explanation: '−3에서 오른쪽으로 5칸 이동하면 +2', twin_json: '', source: '예시(자체 제작)', status: 'PUBLISHED', author: T1, created_at: at(60, 16, 0) },
+    { item_id: 'DEMO-M91', version: '1', subject_id: mathId, unit: '일차방정식', prereq: '이항', stage: '중등', difficulty: '3', type: 'NUMERIC',
+      stem: '5x − 3 = 2x + 9 일 때 x의 값은? (다음 차시용 초안)', image_file_id: '', alt_text: '', choices_json: '[]', answer: '4', require_reduced: 'N',
+      hints_json: JSON.stringify(['x가 있는 항을 왼쪽으로']), explanation: '3x = 12, x = 4', twin_json: '', source: '예시(자체 제작)', status: 'DRAFT', author: T2, created_at: at(3, 17, 0) }
+  ];
+  // 고친 판 예시: 첫 문항은 v1(본문 오타) → v2
+  var v1 = JSON.parse(JSON.stringify(mItems[0]));
+  v1.stem = '56 ÷ 7 을 구하시오'; v1.status = 'PUBLISHED'; v1.created_at = at(66, 16, 0);
+  mItems[0].version = '2';
+  addRows_('Items', [v1].concat(mItems, eItems, extra));
+  var itemsByUnit = {};
+  mItems.concat(eItems).forEach(function (r) { (itemsByUnit[r.subject_id + '|' + r.unit] = itemsByUnit[r.subject_id + '|' + r.unit] || []).push(r); });
+
+  // ---- 지난 수업(수학: 화·목, 영어: 월·수 — 최근 5주) · 관찰 · 다음 지원 1가지
+  var obsBase = tbl_('Observations').sheet.getLastRow() + 1;
+  var sessions = [], obs = [], comments = [], sessMeta = [];
+  var phases = DEFAULT_PHASES;
+  var plan = [];
+  for (var d = 35; d >= 1; d--) {
+    var wd = weekday(d);
+    if (wd === 2 || wd === 4) plan.push({ d: d, cls: DEMO_CLASS, sub: mathId, hh: 10, units: mathUnits, teachers: [[T1, '담당교사'], [T2, '협력교사']] });
+    if (wd === 1 || wd === 3) plan.push({ d: d, cls: DEMO_CLASS2, sub: engId, hh: 13, units: engUnits, teachers: [[T3, '담당교사'], [T2, '협력교사']] });
+  }
+  var subjTags = { };
+  subjTags[mathId] = DEFAULT_SUBJECTS[0][2].concat(COMMON_TAGS);
+  subjTags[engId] = DEFAULT_SUBJECTS[2][2].concat(COMMON_TAGS);
+  var seq = { };
+  plan.forEach(function (pl) {
+    seq[pl.cls] = (seq[pl.cls] || 0) + 1;
+    var k = seq[pl.cls];
+    var started = at(pl.d, pl.hh, 0), plog = [], off = 0;
+    phases.forEach(function (ph) { plog.push({ p: ph.key, at: addSec(started, off * 60) }); off += ph.min + Math.floor(rnd() * 3) - 1; });
+    var ended = addSec(started, off * 60);
+    var sid = 'DEMO-SE' + (pl.cls === DEMO_CLASS ? 'M' : 'E') + (k < 10 ? '0' : '') + k;
+    var unit = pl.units[Math.min(pl.units.length - 1, Math.floor((k - 1) / (pl.cls === DEMO_CLASS ? 1.3 : 2.6)))];
+    sessions.push({ session_id: sid, class_id: pl.cls, date: daysAgoDate_(pl.d), period: pl.cls === DEMO_CLASS ? '3' : '5', status: 'ENDED',
+      current_phase: 'wrap', phase_log_json: JSON.stringify(plog), started_at: started, ended_at: ended, updated_at: ended,
+      obs_from_row: String(obsBase + obs.length), started_by: pl.teachers[0][0], phases_json: JSON.stringify(phases) });
+    var reds = [];
+    students.forEach(function (st) {
+      if (rnd() > 0.62) return;   // 그날 관찰하지 못한 학생도 있다
+      var times = rnd() < 0.3 ? 2 : 1;
+      for (var t = 0; t < times; t++) {
+        var p = st.base + (35 - pl.d) * 0.004 - (st.weak[unit] ? 0.28 : 0);
+        var x = rnd(), sig = x < p ? 'G' : x < p + (1 - p) * 0.62 ? 'Y' : 'R';
+        var phIdx = 1 + Math.floor(rnd() * 2), phStart = (phIdx === 1 ? 7 : 22) * 60;
+        var el = phStart + Math.floor(rnd() * (phIdx === 1 ? 14 : 17) * 60);
+        var te = pl.teachers[rnd() < 0.55 ? 0 : 1];
+        var tags = [];
+        if (sig !== 'G') {
+          tags.push(rnd() < 0.7 ? st.weakTag : subjTags[pl.sub][Math.floor(rnd() * subjTags[pl.sub].length)]);
+          if (rnd() < 0.2) tags.push('#손들기망설임');
+        }
+        var created = addSec(started, el);
+        var o = { obs_id: newId_('O'), client_event_id: 'demo-' + sid + '-' + obs.length, session_id: sid, class_id: pl.cls, student_code: st.code,
+          author_email: te[0], author_role: te[1], kind: 'OBS', signal: sig, tags: tags.filter(function (v, j, a) { return a.indexOf(v) === j; }).join(' '),
+          memo: sig !== 'G' && rnd() < 0.35 ? DEMO_MEMOS[Math.floor(rnd() * DEMO_MEMOS.length)] : '', phase: phases[phIdx].key, elapsed_sec: String(el),
+          case_status: '', claimed_by: '', resolved_at: '', support_method: '', voided: rnd() < 0.02 ? 'TRUE' : '', created_at: created, updated_at: created };
+        if (sig === 'R') {
+          var helper = pl.teachers[rnd() < 0.5 ? 0 : 1][0];
+          o.case_status = 'RESOLVED'; o.claimed_by = helper; o.resolved_at = addSec(created, 90 + Math.floor(rnd() * 240));
+          o.support_method = DEMO_SUPPORT[Math.floor(rnd() * DEMO_SUPPORT.length)]; o.updated_at = o.resolved_at;
+          if (!o.voided) reds.push({ code: st.code, tag: tags[0] || '' });
+        }
+        obs.push(o);
+      }
+    });
+    // 3분 마무리: 교사별 '다음 지원 1가지'
+    pl.teachers.forEach(function (te, ti) {
+      if (ti === 1 && rnd() < 0.4) return;
+      var red = reds.length ? reds[(ti * 3 + Math.floor(rnd() * reds.length)) % reds.length] : null;
+      var body = ti === 0
+        ? (red ? red.code + ' ' + (red.tag || '') + ' — 다음 차시 도입에서 ' + unit + ' 핵심 카드로 먼저 확인' : unit + ' 연습 구간에서 짝 설명 시간을 2분 더 두기')
+        : (red ? red.code + ' 옆자리에서 연습 구간 첫 문제를 함께 시작(' + (red.tag || '선수 개념') + ')' : '연습 구간에 교구 바구니를 미리 배치');
+      comments.push({ comment_id: newId_('CM'), class_id: pl.cls, obs_id: '', session_id: sid, kind: 'REFLECTION', author_email: te[0], body: body,
+        done: '', voided: '', created_at: addSec(ended, 60 + ti * 30) });
+    });
+    sessMeta.push({ sid: sid, cls: pl.cls, d: pl.d, unit: unit, sub: pl.sub });
+  });
+  addRows_('Sessions', sessions);
+  addRows_('Observations', obs);
+  addRows_('Comments', comments);
+
+  // ---- 지난 활동(수학 4개) · 제출
+  var attempts = [], aSeq = 0;
+  function attempt(st, r, actId, classId, isoAt, ok, hint, no, response) {
+    aSeq++;
+    attempts.push({ attempt_id: 'DEMO-AT' + aSeq, client_event_id: 'demo-at-' + aSeq, activity_id: actId, class_id: classId, student_code: st.code,
+      item_id: r.item_id, item_version: r.version, variant_json: '', attempt_no: String(no || 1), response: response !== undefined ? response : (ok ? demoRight_(r) : demoWrong_(r, rnd)),
+      is_correct: ok ? 'TRUE' : 'FALSE', review_status: 'AUTO', feedback: '', hint_level: String(hint || 0),
+      error_tag: !ok && rnd() < 0.5 ? (st.weak[r.unit] ? st.weakTag : '') : '', seconds: String(20 + Math.floor(rnd() * 160)), sim_summary_json: '', created_at: isoAt });
+  }
+  var mathSess = sessMeta.filter(function (m) { return m.cls === DEMO_CLASS; });
+  var acts = [];
+  [[2, 'CARD', '선수 카드: 분수 복습'], [5, 'PRACTICE', '연습: 정수의 덧셈 계단'], [8, 'EXIT', '출구 확인: 정수의 덧셈'], [mathSess.length - 1, 'EXIT', '출구 확인: 정수의 뺄셈']].forEach(function (a, ai) {
+    var m = mathSess[Math.min(a[0], mathSess.length - 1)];
+    if (!m) return;
+    var pool = itemsByUnit[mathId + '|' + (ai === 0 ? '분수의 크기' : ai === 3 ? '정수와 유리수의 뺄셈' : '정수와 유리수의 덧셈')] || [];
+    var its = pool.slice(0, a[1] === 'EXIT' ? 2 : 3);
+    var actId = 'DEMO-A' + (ai + 1);
+    acts.push({ activity_id: actId, class_id: DEMO_CLASS, title: a[2], kind: a[1], item_ids_json: JSON.stringify(its.map(function (r) { return r.item_id; })),
+      open_at: at(m.d, 10, 30), close_at: at(m.d, 10, 45), retry_max: '2', status: 'CLOSED', created_by: T1, created_at: at(m.d + 1, 17, 0) });
+    students.forEach(function (st) {
+      if (rnd() < 0.1) return;
+      its.forEach(function (r, ri) {
+        var ok = rnd() < pOk(st, r, m.d, 0);
+        attempt(st, r, actId, DEMO_CLASS, at(m.d, 10, 32 + ri * 3), ok, 0, 1);
+        if (!ok && rnd() < 0.7) attempt(st, r, actId, DEMO_CLASS, at(m.d, 10, 34 + ri * 3), rnd() < pOk(st, r, m.d, 1), 1, 2);
+      });
+    });
+  });
+  addRows_('Activities', acts);
+
+  // ---- 학생 자율 연습(최근 4주) — 수업에서 배운 단원까지, 틀리면 힌트 보고 다시 풀기도 한다
+  students.forEach(function (st, si) {
+    var tries = {};
+    for (var d = 28; d >= 1; d--) {
+      if (rnd() > st.active * 0.55) continue;
+      var n = 3 + Math.floor(rnd() * 6), hh = 16 + Math.floor(rnd() * 5);
+      var learned = mathSess.filter(function (m) { return m.d >= d; }).map(function (m) { return m.unit; });
+      for (var j = 0; j < n; j++) {
+        var eng = rnd() < 0.3;
+        var units = eng ? engUnits : mathUnits.filter(function (u, ui) { return ui < 4 || learned.indexOf(u) >= 0; });
+        var unit = st.weak[units[0]] && rnd() < 0.3 ? units[0] : units[Math.floor(rnd() * units.length)];
+        if (rnd() < 0.35) { var wk = Object.keys(st.weak).filter(function (u) { return units.indexOf(u) >= 0; }); if (wk.length) unit = wk[0]; }
+        var pool = itemsByUnit[(eng ? engId : mathId) + '|' + unit];
+        if (!pool || !pool.length) continue;
+        var r = pool[Math.floor(rnd() * pool.length)];
+        var hint = r.hints_json !== '[]' && rnd() < 0.25 ? 1 : 0;
+        var ok = rnd() < pOk(st, r, d, hint);
+        tries[r.item_id] = (tries[r.item_id] || 0) + 1;
+        var t0 = at(d, hh, 5 + j * 4);
+        attempt(st, r, SELF_ACT, eng ? DEMO_CLASS2 : DEMO_CLASS, t0, ok, hint, tries[r.item_id]);
+        if (!ok && rnd() < 0.55) {
+          tries[r.item_id]++;
+          var h2 = Math.min(parseJson_(r.hints_json, []).length, hint + 1);
+          attempt(st, r, SELF_ACT, eng ? DEMO_CLASS2 : DEMO_CLASS, addSec(t0, 100), rnd() < pOk(st, r, d, h2), h2, tries[r.item_id]);
+        }
+      }
+    }
+    void si;
+  });
+
+  // ---- 진단: 수학 1회차(약 4주 전, 거의 모두) · 2회차(지난주, 절반 남짓) · 영어(약 2주 전, 절반)
+  var tests = [], mPool = mItems.concat([]), ePool = eItems.concat([]);
+  var stagesM = ['초3~4', '초5~6', '중등'];
+  function diag(st, sub, pool, classId, daysAgo, hh, n) {
+    var picked = pickDiagItems_(pool, stagesM, rnd);
+    var tid = 'DEMO-T' + (tests.length + 1);
+    var start = at(daysAgo, hh, 10), entries = [];
+    picked.forEach(function (r, i) {
+      var ok = rnd() < pOk(st, r, daysAgo, 0) - 0.05;
+      entries.push({ r: r, correct: ok });
+      aSeq++;
+      attempts.push({ attempt_id: 'DEMO-AT' + aSeq, client_event_id: tid + ':' + i, activity_id: tid, class_id: classId, student_code: st.code,
+        item_id: r.item_id, item_version: r.version, variant_json: '', attempt_no: '1', response: ok ? demoRight_(r) : demoWrong_(r, rnd),
+        is_correct: ok ? 'TRUE' : 'FALSE', review_status: 'AUTO', feedback: '', hint_level: '0', error_tag: '',
+        seconds: String(30 + Math.floor(rnd() * 120)), sim_summary_json: '', created_at: addSec(start, 60 * (i + 1)) });
+    });
+    var fin = addSec(start, 60 * (picked.length + 1));
+    tests.push({ test_id: tid, student_code: st.code, subject_id: sub, class_id: classId, kind: 'DIAG',
+      item_refs_json: JSON.stringify(picked.map(function (r) { return { id: r.item_id, v: r.version }; })), status: 'DONE', started_at: start, finished_at: fin,
+      result_json: JSON.stringify(diagResult_(entries, stagesM)) });
+    void n;
+  }
+  students.forEach(function (st, si) {
+    if (si === 0 || rnd() < 0.9) diag(st, mathId, mPool, DEMO_CLASS, 26 + Math.floor(rnd() * 3), 19, 1);
+    if (si !== 0 && (si === 1 || rnd() < 0.55)) diag(st, mathId, mPool, DEMO_CLASS, 4 + Math.floor(rnd() * 4), 20, 2);
+    if (si !== 0 && rnd() < 0.5) diag(st, engId, ePool, DEMO_CLASS2, 10 + Math.floor(rnd() * 5), 19, 1);
+  });
+  attempts.sort(byCreated_);
+  addRows_('Attempts', attempts);
+  addRows_('SelfTests', tests);
+
+  // ---- 공지
+  addRows_('Notices', [
+    { notice_id: newId_('N'), class_id: DEMO_CLASS, title: '스스로 학습 안내', body: '‘스스로’ 메뉴에서 연습 문제와 나의 진단을 할 수 있어요. 진단은 성적에 들어가지 않습니다.', created_by: T1, created_at: at(20, 8, 30), active: 'Y' },
+    { notice_id: newId_('N'), class_id: DEMO_CLASS, title: '다음 주 출구 확인', body: '정수와 유리수의 뺄셈을 2문항 확인합니다. 틀려도 다시 도전할 수 있어요.', created_by: T1, created_at: at(2, 8, 30), active: 'Y' },
+    { notice_id: newId_('N'), class_id: DEMO_CLASS2, title: '영어 단어 카드', body: '이번 주 어휘 카드는 교실 뒤 게시판에 있어요.', created_by: T3, created_at: at(6, 8, 40), active: 'Y' }
+  ]);
+  CacheService.getScriptCache().remove('obsgen');
+  audit_(ctx.user.email, 'seedDemo', DEMO_CLASS + ',' + DEMO_CLASS2,
+    'accounts=' + accts.length + ',items=' + (mItems.length + eItems.length + extra.length + 1) + ',sessions=' + sessions.length + ',obs=' + obs.length + ',attempts=' + attempts.length + ',tests=' + tests.length);
+  return {
+    class_id: DEMO_CLASS, class_ids: [DEMO_CLASS, DEMO_CLASS2], students: 30, credentials: creds, test_password: !!shared,
+    counts: { classes: 2, items: mItems.length + eItems.length + extra.length + 1, sessions: sessions.length, observations: obs.length,
+      activities: acts.length, attempts: attempts.length, diagnoses: tests.length, reflections: comments.length }
+  };
 });
 
 def_('clearDemo', { roles: SUPER, lock: true }, function (ctx) {
@@ -1755,12 +2647,13 @@ def_('clearDemo', { roles: SUPER, lock: true }, function (ctx) {
   n += keepRows_('Accounts', function (r) { return !isDemoEmail(r.email); });
   n += keepRows_('Members', function (r) { return !isDemoEmail(r.email) && !isDemoClass(r.class_id); });
   n += keepRows_('Classes', function (r) { return !isDemoClass(r.class_id); });
-  ['Activities', 'Attempts', 'Sessions', 'Observations', 'Comments', 'Notices'].forEach(function (name) {
+  n += keepRows_('Items', function (r) { return String(r.item_id || '').indexOf('DEMO-') !== 0; });
+  ['Activities', 'Attempts', 'Sessions', 'Observations', 'Comments', 'Notices', 'SelfTests'].forEach(function (name) {
     n += keepRows_(name, function (r) { return !isDemoClass(r.class_id); });
   });
   CacheService.getScriptCache().remove('obsgen');   // 관찰 위치가 바뀌었으므로 세션 캐시 전체 무효화
   for (var i = 1; i <= 30; i++) dropAcctCache_('student' + (i < 10 ? '0' : '') + i + DEMO_DOMAIN);
-  dropAcctCache_('teacher1' + DEMO_DOMAIN); dropAcctCache_('teacher2' + DEMO_DOMAIN);
+  ['teacher1', 'teacher2', 'teacher3'].forEach(function (t) { dropAcctCache_(t + DEMO_DOMAIN); });
   audit_(ctx.user.email, 'clearDemo', DEMO_CLASS, 'rows=' + n);
   return { removed: n };
 });

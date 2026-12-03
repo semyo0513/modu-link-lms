@@ -15,7 +15,7 @@ const SIG = {
 const METHODS = ['1:1 설명', '힌트 제공', '교구 활용', '짝 도움', '기타'];
 const POLL_MS = 5000;
 
-function sigPill(sig, small) {
+export function sigPill(sig, small) {
   if (!sig) return h('span', { class: 'sig none' + (small ? ' sm' : '') }, h('span', { class: 'sig-glyph', 'aria-hidden': 'true', text: '○' }), h('span', { text: '미관찰' }));
   const s = SIG[sig];
   return h('span', { class: 'sig sig-' + sig + (small ? ' sm' : '') }, h('span', { class: 'sig-glyph', 'aria-hidden': 'true', text: s.glyph }), h('span', { text: s.label }));

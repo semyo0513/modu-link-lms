@@ -106,7 +106,7 @@ test('화면 흐름: 슈퍼관리자 → 예시 데이터 → 명단(보호 모�
     assert.ok(seatBox.width >= 56 && seatBox.height >= 56, '좌석 56px 이상');
     await shot(page, '03-roster-protected');
     await page.getByRole('button', { name: '코드명 보호' }).click();
-    await page.getByText('예시학생01').waitFor();
+    await page.locator('.seat').getByText('예시학생01').waitFor();
     assert.ok(env.sheetRows('AuditLog').some((l) => l.action === 'roster.reveal'), '실명 열람 기록');
     await page.getByRole('button', { name: '공유 안전' }).click();
     await page.getByText('화면 공유 안전 모드').waitFor();
@@ -223,7 +223,7 @@ test('화면 흐름: 슈퍼관리자 → 예시 데이터 → 명단(보호 모�
     await page4.getByRole('heading', { name: '해야 할 활동' }).waitFor();
     body = await page4.locator('body').innerText();
     assert.ok(!body.includes('예시학생02') && !body.includes('예시 담당교사'), '학생 화면에 타인 정보 없음');
-    assert.deepEqual(await page4.locator('.bottomnav a').allInnerTexts(), ['홈', '활동']);
+    assert.deepEqual(await page4.locator('.bottomnav a').allInnerTexts(), ['홈', '스스로', '활동']);
     await noHScroll(page4);
     await shot(page4, '08-student-home');
 
@@ -246,7 +246,7 @@ test('좌석 편집: 끌어 놓기·눌러서 바꾸기·통로·크기·저장 
   env.ctx.setup();
   const owner = env.sheetRows('Accounts')[0];
   const tok = (() => { const r = env.call('login', { email: owner.email, password: owner.temp_pw }).data; return env.call('setPassword', { newPassword: 'SuperPass#2026' }, r.token).data.token; })();
-  const demo = env.call('seedDemo', {}, tok).data;
+  const demo = env.call('seedDemo', { minimal: true }, tok).data;
   const t1 = demo.credentials.find((c) => c.email === 'teacher1@demo.link');
   const srv = await serve();
   const base = `http://127.0.0.1:${srv.address().port}/`;
@@ -380,7 +380,7 @@ test('수업 콕핏: 두 교사 동시 기록·분담·되돌리기·오프라�
   env.ctx.setup();
   const owner = env.sheetRows('Accounts')[0];
   const tok = (() => { const r = env.call('login', { email: owner.email, password: owner.temp_pw }).data; return env.call('setPassword', { newPassword: 'SuperPass#2026' }, r.token).data.token; })();
-  const demo = env.call('seedDemo', {}, tok).data;
+  const demo = env.call('seedDemo', { minimal: true }, tok).data;
   const t1 = demo.credentials.find((c) => c.email === 'teacher1@demo.link');
   const t2 = demo.credentials.find((c) => c.email === 'teacher2@demo.link');
   const srv = await serve();
@@ -540,7 +540,7 @@ test('문항은행: 교사 관리 탭 → 4유형 입력·검사·새 판·이�
   env.ctx.setup();
   const owner = env.sheetRows('Accounts')[0];
   const tok = (() => { const r = env.call('login', { email: owner.email, password: owner.temp_pw }).data; return env.call('setPassword', { newPassword: 'SuperPass#2026' }, r.token).data.token; })();
-  const demo = env.call('seedDemo', {}, tok).data;
+  const demo = env.call('seedDemo', { minimal: true }, tok).data;
   const t1 = demo.credentials.find((c) => c.email === 'teacher1@demo.link');
   const srv = await serve();
   const base = `http://127.0.0.1:${srv.address().port}/`;
@@ -617,6 +617,145 @@ test('문항은행: 교사 관리 탭 → 4유형 입력·검사·새 판·이�
     await page.setViewportSize({ width: 1280, height: 900 });
     await shot(page, '17-items-pc');
     assert.deepEqual(stats.errors, []);
+  } finally {
+    await browser.close();
+    srv.close();
+  }
+});
+
+test('스스로 학습(학생 휴대폰): 대시보드 → 단원 연습(힌트·오답·다시 풀기·정답) → 진단(이어 하기·제출) → 결과 · 교사 학급 화면 현황·지난 수업', { timeout: 180000 }, async () => {
+  const env = createEnv();
+  env.ctx.setup();
+  const owner = env.sheetRows('Accounts')[0];
+  const tok0 = env.call('login', { email: owner.email, password: owner.temp_pw }).data.token;
+  const tok = env.call('setPassword', { newPassword: 'SuperPass#2026' }, tok0).data.token;
+  const demo = env.call('seedDemo', { test_password: 'demo-1234' }, tok).data;
+  assert.ok(demo.counts.sessions > 10);
+  const srv = await serve();
+  const base = `http://127.0.0.1:${srv.address().port}/`;
+  const browser = await chromium.launch();
+  const stats = { requests: 0, dialogs: 0, errors: [] };
+  try {
+    const page = await (await browser.newContext({ viewport: { width: 360, height: 740 }, isMobile: true, hasTouch: true, locale: 'ko-KR', timezoneId: 'Asia/Seoul' })).newPage();
+    await wire(page, env, stats);
+    await page.goto(base);
+    await page.getByLabel('이메일').fill('student01@demo.link');
+    await page.getByLabel('비밀번호').fill('demo-1234');
+    await page.getByRole('button', { name: '로그인' }).click();
+    // 시험 모드: 새 비밀번호 없이 바로 학생 홈
+    await page.getByRole('heading', { name: '스스로 학습' }).waitFor();
+    await page.getByText('스스로 학습 안내').waitFor();   // 공지
+    await page.getByRole('link', { name: '연습 문제 풀기' }).click();
+    await page.getByRole('heading', { name: '오늘도 한 걸음' }).waitFor();
+    await page.getByRole('heading', { name: '최근 14일 푼 문항 수' }).waitFor();
+    assert.equal(await page.locator('.day-col').count(), 14);
+    assert.ok(await page.locator('.subject-card').count() === 2, '수학·영어');
+    await page.getByRole('heading', { name: '나의 진단 기록' }).waitFor();
+    let body = await page.locator('body').innerText();
+    assert.ok(!/예시학생0[2-9]|순위|등급/.test(body), '타인 정보·순위·등급 없음');
+    await noHScroll(page);
+    await shot(page, '30-learn-dashboard');
+
+    // 단원 연습: 정수와 유리수의 덧셈
+    await page.locator('.subject-card[data-subject="수학"]').getByRole('link', { name: '정수와 유리수의 덧셈 연습' }).click();
+    await page.getByRole('heading', { name: '정수와 유리수의 덧셈' }).waitFor();
+    await page.locator('.q-card').waitFor();
+    const bank = Object.fromEntries(env.sheetRows('Items').map((r) => [r.item_id, r]));
+    const id = await page.locator('.q-card').getAttribute('data-item');
+    const item = bank[id];
+    assert.equal(item.unit, '정수와 유리수의 덧셈');
+    if (item.hints_json !== '[]') {
+      await page.getByRole('button', { name: '힌트 1 보기' }).click();
+      await page.locator('.hint-card').first().waitFor();
+    }
+    // 오답 → 다시 풀기 → 정답
+    const right = item.type === 'CHOICE' ? item.answer : String(item.answer).split('|')[0];
+    const wrong = item.type === 'CHOICE' ? (item.answer === '1' ? '2' : '1') : '999';
+    const answer = async (v) => {
+      if (item.type === 'CHOICE') await page.locator('.q-choice[data-k="' + v + '"]').click();
+      else await page.getByLabel('답 입력').fill(v);
+      await page.getByRole('button', { name: '제출' }).click();
+    };
+    await answer(wrong);
+    await page.getByText('아쉬워요, 다시 생각해 봐요').waitFor();
+    assert.equal(await page.getByRole('button', { name: '제출' }).isVisible(), false, '채점 뒤 제출 단추 숨김');
+    await shot(page, '31-practice-wrong');
+    await page.getByRole('button', { name: '다시 풀어 보기' }).click();
+    await answer(right);
+    await page.getByText(item.hints_json !== '[]' ? '힌트를 보고 해결했어요!' : '스스로 해결했어요!').waitFor();   // 다시 풀어도 앞서 본 힌트는 기록
+    await page.getByText('이번에 2문항 · 맞힘 1').waitFor();
+    await shot(page, '32-practice-right');
+    const mine = env.sheetRows('Attempts').filter((a) => a.item_id === id && a.activity_id === 'SELF').slice(-2);
+    assert.deepEqual(mine.map((a) => a.is_correct), ['FALSE', 'TRUE']);
+    // 수치 문항 기호 단추(− / .)가 있는 문항이면 입력 칸에 들어간다
+    await page.getByRole('button', { name: '다음 문제' }).click();
+    await page.locator('.q-card:not(.answered)').waitFor();
+    assert.notEqual(await page.locator('.q-card').getAttribute('data-item'), id, '방금 푼 문제는 다시 나오지 않음');
+    if (await page.getByRole('button', { name: '− 빼기' }).count()) {
+      await page.getByRole('button', { name: '− 빼기' }).click();
+      assert.equal(await page.getByLabel('답 입력').inputValue(), '-');
+    }
+    await noHScroll(page);
+
+    // 진단: 시작 → 3문항 답 → 새로 고침 → 이어 하기 → 제출
+    await page.goto(base + '#/learn');
+    await page.locator('.subject-card[data-subject="수학"]').getByRole('link', { name: '나의 진단' }).click();
+    await page.getByRole('heading', { name: '지금 어디까지 알고 있을까?' }).waitFor();
+    await page.getByRole('button', { name: '진단 시작하기' }).click();
+    await page.getByRole('heading', { name: '1 / 12' }).waitFor();
+    await shot(page, '33-diag-item');
+    const answerCur = async () => {
+      const it = bank[await page.locator('.q-card').getAttribute('data-item')];
+      const v = it.type === 'CHOICE' ? it.answer : String(it.answer).split('|')[0];
+      if (it.type === 'CHOICE') await page.locator('.q-choice[data-k="' + v + '"]').click();
+      else await page.getByLabel('답 입력').fill(v);
+    };
+    for (let i = 0; i < 3; i++) { await answerCur(); await page.getByRole('button', { name: '다음' }).click(); }
+    await page.getByRole('heading', { name: '4 / 12' }).waitFor();
+    assert.ok(!/정답|해설/.test(await page.locator('.q-card').innerText()), '진단 중에는 정답·해설 없음');
+    await page.reload();
+    await page.getByRole('button', { name: '진단 시작하기' }).click();
+    await page.getByRole('heading', { name: '4 / 12' }).waitFor();   // 기기에 남은 답으로 이어 하기
+    await page.getByText('답함 3/12').waitFor();
+    for (let i = 3; i < 11; i++) { await answerCur(); await page.getByRole('button', { name: '다음' }).click(); }
+    await page.getByRole('heading', { name: '12 / 12' }).waitFor();
+    await page.getByRole('button', { name: '제출하고 결과 보기' }).click();   // 마지막 문항은 비워 둠 → 확인 창
+    await page.getByRole('dialog').getByText('1개 있어요').waitFor();
+    await page.getByRole('dialog').getByRole('button', { name: '제출' }).click();
+    await page.getByRole('heading', { name: '12문항 중 11문항 맞혔어요' }).waitFor();
+    await page.getByRole('heading', { name: '단원별 상태' }).waitFor();
+    assert.equal(await page.locator('.report-unit').count(), 8);
+    assert.ok(await page.getByText(/지난 진단\(/).count() > 0, '지난 진단과 비교');
+    assert.ok(await page.locator('.chg').count() > 0, '단원별 변화 표시');
+    await page.locator('details.review-item').last().locator('summary').click();
+    await page.getByText('(답하지 않음)').waitFor();
+    await noHScroll(page);
+    await shot(page, '34-diag-report');
+    assert.match(page.url(), /#\/learn\/report\/T-/);
+    assert.equal(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('link.diag.')).length), 0, '제출 후 기기 저장 답 삭제');
+
+    // 교사(PC): 학급 화면 → 자율 학습 현황 · 지난 수업 기록, 홈 → 다음 차시 약속
+    const tp = await (await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: 'ko-KR', timezoneId: 'Asia/Seoul' })).newPage();
+    await wire(tp, env, stats);
+    await tp.goto(base);
+    await tp.getByLabel('이메일').fill('teacher1@demo.link');
+    await tp.getByLabel('비밀번호').fill('demo-1234');
+    await tp.getByRole('button', { name: '로그인' }).click();
+    await tp.getByRole('heading', { name: '담당 학급' }).waitFor();
+    assert.ok(await tp.locator('.card', { hasText: '다음 차시 약속' }).locator('.list-row').count() >= 1, '다음 차시 약속');
+    await tp.getByRole('link', { name: /\[예시\] 1학년 1반 수학/ }).click();
+    await tp.getByRole('heading', { name: '학생 자율 학습 · 최근 14일' }).waitFor();
+    await tp.getByRole('heading', { name: '지난 수업 기록' }).waitFor();
+    assert.equal(await tp.locator('.self-table tbody tr').count(), 30);
+    assert.ok(await tp.locator('.history-row').count() >= 8);
+    body = await tp.locator('body').innerText();
+    assert.ok(!body.includes('예시학생'), '보호 모드에서 실명 없음');
+    await shot(tp, '35-teacher-class');
+    await tp.getByRole('button', { name: '코드명 보호' }).click();
+    await tp.locator('.self-table').getByText('예시학생01').waitFor();
+
+    assert.equal(stats.dialogs, 0);
+    assert.deepEqual(stats.errors.filter((e) => !/favicon/.test(e)), [], '콘솔 오류 없음');
   } finally {
     await browser.close();
     srv.close();

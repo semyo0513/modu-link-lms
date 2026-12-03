@@ -23,10 +23,10 @@ function superToken(env, owner) {
   return s.token;
 }
 
-test('A3: 빈 시트에서 setup → 14개 시트·열 생성, 다시 실행해도 데이터 유지', () => {
+test('A3: 빈 시트에서 setup → 15개 시트·열 생성, 다시 실행해도 데이터 유지', () => {
   const { env, owner } = boot();
   const names = env.ss.getSheets().map((s) => s.getName());
-  const want = ['Config', 'Accounts', 'Subjects', 'Classes', 'Members', 'Items', 'Activities', 'Attempts', 'Sessions', 'Observations', 'Comments', 'StageLog', 'Notices', 'AuditLog'];
+  const want = ['Config', 'Accounts', 'Subjects', 'Classes', 'Members', 'Items', 'Activities', 'Attempts', 'Sessions', 'Observations', 'Comments', 'StageLog', 'Notices', 'AuditLog', 'SelfTests'];
   assert.deepEqual(names.sort(), want.slice().sort());
   assert.ok(!names.includes('Sheet1'), '빈 기본 시트는 정리');
   const head = env.ss.getSheetByName('Accounts').getRange(1, 1, 1, 30).getValues()[0].filter(String);
@@ -234,7 +234,7 @@ test('예시 데이터 만들기·로그인·지우기', () => {
   ok(env.call('signup', { email: 'real@s.kr', password: 'password1', name: '실사용자', role: 'TEACHER' }));
   const d = ok(env.call('seedDemo', {}, tok));
   assert.equal(d.students, 30);
-  assert.equal(d.credentials.length, 3);
+  assert.equal(d.credentials.length, 6, '교사 3명 + 학생 3명 임시 비밀번호');
   fail(env.call('seedDemo', {}, tok), 'EXISTS');
   const t1 = d.credentials.find((c) => c.email === 'teacher1@demo.link');
   const r = ok(env.call('login', { email: t1.email, password: t1.temp_pw }));
@@ -251,6 +251,10 @@ test('예시 데이터 만들기·로그인·지우기', () => {
   assert.ok(emails.includes('real@s.kr') && emails.includes(owner.email));
   assert.ok(!emails.some((e) => e.endsWith('@demo.link')));
   assert.equal(env.sheetRows('Classes').length, 0);
+  for (const name of ['Items', 'Sessions', 'Observations', 'Comments', 'Activities', 'Attempts', 'SelfTests', 'Notices', 'Members']) {
+    assert.equal(env.sheetRows(name).length, 0, name + ' 예시 행 모두 지움');
+  }
+  assert.equal(env.sheetRows('Subjects').length, 5, '과목은 그대로');
   fail(env.call('home', {}, tt), 'AUTH');
 });
 
@@ -392,7 +396,7 @@ test('좌석 배치 저장: 권한·통로·중복·미지정·학급 설정 변
 
 // ---------------------------------------------------------------- 2차: 수업 콕핏
 function demoTeachers(env, tok) {
-  const d = ok(env.call('seedDemo', {}, tok));
+  const d = ok(env.call('seedDemo', { minimal: true }, tok));
   const login = (email, pw) => {
     const c = d.credentials.find((x) => x.email === email);
     const r = ok(env.call('login', { email, password: c.temp_pw }));
@@ -586,4 +590,202 @@ test('유리수 읽기', () => {
   assert.equal(R('.25'), '1/4');
   assert.equal(R('1/0'), null);
   assert.equal(R('abc'), null);
+});
+
+// ---------------------------------------------------------------- v2.1 스스로 학습 · 다회차 예시 데이터
+
+function fullDemo() {
+  const { env, owner } = boot();
+  const tok = superToken(env, owner);
+  const d = ok(env.call('seedDemo', { test_password: 'demo-1234' }, tok));
+  const login = (email) => ok(env.call('login', { email, password: 'demo-1234' })).token;
+  return { env, tok, d, login };
+}
+
+test('예시 데이터(시험 모드): 다회차 수업·문항·풀이·진단이 이미 쌓인 상태, 모든 예시 계정 바로 로그인', () => {
+  const { env, d, login } = fullDemo();
+  assert.equal(d.test_password, true);
+  assert.equal(d.credentials.length, 33, '교사 3 + 학생 30');
+  assert.ok(d.credentials.every((c) => !c.temp_pw));
+  const k = d.counts;
+  assert.equal(k.classes, 2);
+  assert.ok(k.items >= 45, 'items ' + k.items);
+  assert.ok(k.sessions >= 15, 'sessions ' + k.sessions);
+  assert.ok(k.observations >= 200, 'obs ' + k.observations);
+  assert.ok(k.attempts >= 1000, 'attempts ' + k.attempts);
+  assert.ok(k.diagnoses >= 30, 'diag ' + k.diagnoses);
+  // 비밀번호 평문 없음, 임시 비밀번호 없이 바로 로그인(새 비밀번호 설정 없음)
+  const accts = env.sheetRows('Accounts').filter((a) => a.email.endsWith('@demo.link'));
+  assert.equal(accts.length, 33);
+  assert.ok(accts.every((a) => !a.temp_pw && /^\d+\$/.test(a.pw_hash)));
+  assert.equal(ok(env.call('login', { email: 'student17@demo.link', password: 'demo-1234' })).mustChange, false);
+  // 지난 수업: 모두 끝났고 날짜가 오늘보다 앞, 관찰 위치(obs_from_row)가 맞아서 세션 상태를 다시 만들 수 있음
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Seoul' }).format(new Date());
+  const sess = env.sheetRows('Sessions');
+  assert.ok(sess.every((s) => s.status === 'ENDED' && String(s.date) < today));
+  const t1 = login('teacher1@demo.link');
+  const mid = sess.filter((x) => x.class_id === 'DEMO-C1')[3];
+  const one = ok(env.call('session.state', { session_id: mid.session_id }, t1));
+  const want = env.sheetRows('Observations').filter((o) => o.session_id === mid.session_id).length;
+  assert.equal(one.obs.length, want, '지난 세션 관찰을 시트 위치부터 정확히 다시 읽음');
+  // 오늘 수업을 시작하면 새 세션(지난 세션에 합류하지 않음)
+  const st = ok(env.call('session.start', { class_id: 'DEMO-C1' }, t1));
+  assert.equal(st.joined, false);
+  assert.equal(st.obs.length, 0);
+  // 지난 수업 기록·다음 차시 약속
+  const hist = ok(env.call('session.history', { class_id: 'DEMO-C1' }, t1));
+  assert.ok(hist.sessions.length >= 8);
+  assert.ok(hist.sessions[0].date > hist.sessions[1].date, '최근 수업부터');
+  assert.ok(hist.sessions.every((x) => x.counts.G + x.counts.Y + x.counts.R > 0 && x.reflections.length >= 1));
+  const home = ok(env.call('home', {}, t1));
+  assert.ok(home.promises.length >= 1 && home.notices.length >= 1);
+  fail(env.call('session.history', { class_id: 'DEMO-C2' }, t1), 'FORBIDDEN');
+  // 교사 3은 영어 학급만
+  const t3 = login('teacher3@demo.link');
+  assert.deepEqual(ok(env.call('home', {}, t3)).classes.map((c) => c.class_id), ['DEMO-C2']);
+  // 같은 씨앗이면 같은 모양(문항 순서·수업 수)
+  const { d: d2 } = fullDemo();
+  assert.equal(d2.counts.sessions, k.sessions);
+  assert.equal(d2.counts.items, k.items);
+});
+
+test('스스로 학습: 개요 · 다음 문항(정답 없음) · 힌트 기록 · 채점 · 재전송 1건 · 오답 다시 풀기', () => {
+  const { env, login } = fullDemo();
+  const s1 = login('student01@demo.link');
+  const ov = ok(env.call('self.overview', {}, s1));
+  assert.deepEqual(ov.subjects.map((s) => s.name).sort(), ['수학', '영어']);
+  const math = ov.subjects.find((s) => s.name === '수학');
+  assert.equal(math.units[0].unit, '나눗셈', '단원은 단계 순');
+  assert.ok(ov.stats.total > 20 && ov.stats.days.length === 14);
+  assert.ok(ov.diagnoses.length >= 1 && ov.recommend.length >= 1);
+  const raw = JSON.stringify(ov);
+  assert.ok(!/student02|예시학생02|author|explanation|"answer"/.test(raw), '다른 학생·정답·해설 없음');
+  // 다음 문항: 정답·해설·힌트 내용이 없다
+  const n = ok(env.call('self.next', { subject_id: math.subject_id, mode: 'unit', unit: '정수와 유리수의 덧셈' }, s1));
+  assert.ok(n.item && n.pool === 7);
+  for (const k of ['answer', 'explanation', 'hints', 'hints_json', 'author']) assert.ok(!(k in n.item), k);
+  // 서술형·초안은 나오지 않는다
+  const seen = new Set();
+  for (let i = 0; i < 40; i++) {
+    const x = ok(env.call('self.next', { subject_id: math.subject_id, skip: [...seen] }, s1)).item;
+    seen.add(x.item_id);
+    assert.notEqual(x.type, 'ESSAY');
+    assert.ok(!['DEMO-M90', 'DEMO-M91'].includes(x.item_id));
+  }
+  assert.equal(seen.size, 34, '건너뛰기 목록으로 한 바퀴 돌며 겹치지 않음');
+  // 수치 문항: 힌트 → 오답 → 재전송 → 정답(다른 표현)
+  const it = { item_id: 'DEMO-M20', version: 1 };   // (−1/2) + (+1/3) = −1/6
+  const hint = ok(env.call('self.hint', { ...it, level: 1 }, s1));
+  assert.match(hint.hint, /통분/);
+  fail(env.call('self.hint', { ...it, level: 3 }, s1), 'INVALID');
+  const before = env.sheetRows('Attempts').length;
+  const w = ok(env.call('self.submit', { ...it, response: '1/6', client_event_id: 'ce-a' }, s1));
+  assert.equal(w.is_correct, false);
+  assert.equal(w.hint_level, 1, '힌트 사용 단계는 서버가 기억');
+  assert.equal(w.answer, '-1/6');
+  const again = ok(env.call('self.submit', { ...it, response: '1/6', client_event_id: 'ce-a' }, s1));
+  assert.equal(again.duplicate, true);
+  assert.equal(env.sheetRows('Attempts').length, before + 1, '재전송해도 1건');
+  assert.equal(ok(env.call('self.submit', { ...it, response: '−2/12', client_event_id: 'ce-b' }, s1)).is_correct, true);
+  // 기약분수 요구
+  const red = ok(env.call('self.submit', { item_id: 'DEMO-M06', version: 1, response: '2/4', client_event_id: 'ce-c' }, s1));
+  assert.equal(red.is_correct, false);
+  assert.match(red.note, /기약분수/);
+  // 단답: 공백·대소문자, 여러 정답 / 객관식: 번호
+  assert.equal(ok(env.call('self.submit', { item_id: 'DEMO-E03', version: 1, response: '  Little ', client_event_id: 'ce-d' }, s1)).is_correct, true);
+  assert.equal(ok(env.call('self.submit', { item_id: 'DEMO-E05', version: 1, response: '2', client_event_id: 'ce-e' }, s1)).is_correct, true);
+  fail(env.call('self.submit', { item_id: 'DEMO-E05', version: 1, response: '  ', client_event_id: 'ce-f' }, s1), 'INVALID');
+  fail(env.call('self.submit', { item_id: 'DEMO-M91', version: 1, response: '4', client_event_id: 'ce-g' }, s1), 'INVALID');
+  // 시도 행: 학생 코드만, 자율 연습 표시
+  const row = env.sheetRows('Attempts').find((a) => a.client_event_id === 'ce-b');
+  assert.equal(row.activity_id, 'SELF');
+  assert.equal(row.response, '−2/12', '입력 그대로 저장');
+  assert.equal(row.class_id, 'DEMO-C1');
+  // 오답 다시 풀기: 마지막 시도가 틀린 문항만
+  const wr = ok(env.call('self.next', { subject_id: math.subject_id, mode: 'wrong' }, s1));
+  if (wr.item) {
+    const mine = env.sheetRows('Attempts').filter((a) => a.client_event_id === 'ce-a')[0].student_code;
+    const last = env.sheetRows('Attempts').filter((a) => a.student_code === mine && a.item_id === wr.item.item_id).sort((a, b) => (a.created_at < b.created_at ? -1 : 1)).pop();
+    assert.equal(last.is_correct, 'FALSE', '마지막 시도가 틀린 문항');
+    assert.equal(wr.seen, 'WRONG');
+  } else assert.equal(wr.reason, 'NO_WRONG');
+  // 권한: 교사는 학생 기능 불가, 학생은 다른 과목·교사 기능 불가
+  const t1 = login('teacher1@demo.link');
+  fail(env.call('self.overview', {}, t1), 'FORBIDDEN');
+  fail(env.call('self.next', { subject_id: 'SUB-NOPE' }, s1), 'FORBIDDEN');
+  fail(env.call('self.classSummary', { class_id: 'DEMO-C1' }, s1), 'FORBIDDEN');
+  fail(env.call('session.history', { class_id: 'DEMO-C1' }, s1), 'FORBIDDEN');
+});
+
+test('나의 진단: 단원마다 고르게 · 끝나기 전 정답 없음 · 이어 하기 · 결과(지난 진단 비교) · 재전송 · 그만두기', () => {
+  const { env, login } = fullDemo();
+  const s1 = login('student01@demo.link');
+  const math = ok(env.call('self.overview', {}, s1)).subjects.find((s) => s.name === '수학');
+  const t = ok(env.call('self.diag.start', { subject_id: math.subject_id }, s1));
+  assert.equal(t.items.length, 12);
+  const units = t.items.map((x) => x.unit);
+  assert.equal(new Set(units).size, 8, '8개 단원 모두 포함');
+  assert.deepEqual(units.slice(0, 2), ['나눗셈', '나눗셈'], '쉬운 단계부터');
+  assert.ok(!/"answer"|explanation/.test(JSON.stringify(t)));
+  // 다시 시작하면 같은 진단(이어 하기)
+  const t2 = ok(env.call('self.diag.start', { subject_id: math.subject_id }, s1));
+  assert.equal(t2.test_id, t.test_id);
+  assert.equal(t2.resumed, true);
+  assert.equal(ok(env.call('self.diag.get', { test_id: t.test_id }, s1)).status, 'OPEN');
+  // 정답을 찾아 절반만 맞힌다
+  const bank = Object.fromEntries(env.sheetRows('Items').map((r) => [r.item_id, r]));
+  const answers = t.items.map((x, i) => {
+    const r = bank[x.item_id];
+    const right = r.type === 'CHOICE' ? r.answer : String(r.answer).split('|')[0];
+    return { item_id: x.item_id, response: i % 2 === 0 ? right : (r.type === 'CHOICE' ? (r.answer === '1' ? '2' : '1') : 'zzz'), seconds: 30 };
+  });
+  answers.pop();   // 마지막 문항은 비워 둠
+  const rep = ok(env.call('self.diag.submit', { test_id: t.test_id, answers }, s1));
+  assert.equal(rep.status, 'DONE');
+  assert.equal(rep.total, 12);
+  assert.equal(rep.correct, 6);
+  assert.equal(rep.units.length, 8);
+  assert.ok(rep.units.every((u) => ['GOOD', 'PRACTICE', 'REVIEW'].includes(u.level)));
+  assert.ok(rep.prev && rep.prev.test_id.startsWith('DEMO-T'), '지난 진단과 비교');
+  assert.ok(rep.units.some((u) => u.prev_level), '단원별 지난 상태');
+  assert.ok(rep.recommend.length >= 1 && rep.recommend.length <= 3);
+  assert.equal(rep.review.length, 12);
+  assert.equal(rep.review[11].response, '', '비운 문항');
+  assert.equal(rep.review[11].is_correct, false);
+  assert.ok(rep.review.every((q) => q.answer), '끝난 뒤에는 정답을 보여 줌');
+  assert.ok(!JSON.stringify(rep).match(/rank|grade|등급|순위/), '등급·순위 없음');
+  // 재전송: 다시 보내도 시도 행이 늘지 않음
+  const n0 = env.sheetRows('Attempts').length;
+  ok(env.call('self.diag.submit', { test_id: t.test_id, answers }, s1));
+  assert.equal(env.sheetRows('Attempts').length, n0);
+  // 개요에 반영, 추천은 최근 진단 기준
+  const ov2 = ok(env.call('self.overview', {}, s1));
+  assert.equal(ov2.diagnoses[0].test_id, t.test_id);
+  assert.ok(ov2.recommend.some((r) => r.reason === '최근 진단'));
+  // 다른 학생은 이 진단을 볼 수 없음
+  const s2 = login('student02@demo.link');
+  fail(env.call('self.diag.get', { test_id: t.test_id }, s2), 'NOT_FOUND');
+  // 영어 진단 시작 → 그만두기 → 새로 시작하면 새 진단
+  const eng = ov2.subjects.find((s) => s.name === '영어');
+  const e1 = ok(env.call('self.diag.start', { subject_id: eng.subject_id }, s1));
+  assert.ok(e1.items.length >= 8);
+  ok(env.call('self.diag.cancel', { test_id: e1.test_id }, s1));
+  fail(env.call('self.diag.cancel', { test_id: e1.test_id }, s1), 'INVALID');
+  assert.notEqual(ok(env.call('self.diag.start', { subject_id: eng.subject_id }, s1)).test_id, e1.test_id);
+});
+
+test('교사: 학생 자율 학습 현황(코드명) · 담당 학급만', () => {
+  const { env, login } = fullDemo();
+  const t1 = login('teacher1@demo.link');
+  const s = ok(env.call('self.classSummary', { class_id: 'DEMO-C1' }, t1));
+  assert.equal(s.total_students, 30);
+  assert.ok(s.active_students >= 10 && s.diag_students >= 20);
+  assert.ok(s.units.length >= 5);
+  assert.ok(s.units[0].correct / s.units[0].n <= s.units[s.units.length - 1].correct / s.units[s.units.length - 1].n, '정답률 낮은 단원부터');
+  const raw = JSON.stringify(s);
+  assert.ok(!/@demo\.link|예시학생/.test(raw), '이름·이메일 없이 코드만');
+  assert.ok(s.students.every((x) => /^S[A-Z2-9]{5}$/.test(x.code)));
+  fail(env.call('self.classSummary', { class_id: 'DEMO-C2' }, t1), 'FORBIDDEN');
+  const t2 = login('teacher2@demo.link');
+  ok(env.call('self.classSummary', { class_id: 'DEMO-C2' }, t2));
 });
