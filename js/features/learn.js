@@ -108,7 +108,7 @@ function renderDash(box, d) {
 }
 
 // ------------------------------------------------------------------ 문항 보기(연습·진단 공통)
-function itemBody(item, value, onChange, onEnter) {
+export function itemBody(item, value, onChange, onEnter) {
   const wrap = h('div', { class: 'q-body' });
   wrap.appendChild(h('p', { class: 'q-stem', text: item.stem }));
   let get;
@@ -132,6 +132,12 @@ function itemBody(item, value, onChange, onEnter) {
     paint();
     wrap.appendChild(group);
     get = () => cur;
+  } else if (item.type === 'ESSAY') {
+    const ta = h('textarea', { class: 'q-essay', rows: '5', maxlength: '3000', value: value || '', 'aria-label': '답 입력', placeholder: '풀이 과정을 글로 써 보세요',
+      oninput: () => onChange && onChange(ta.value) });
+    wrap.appendChild(ta);
+    wrap.appendChild(h('p', { class: 'hint', text: '서술형은 선생님이 확인한 뒤 피드백을 남깁니다.' }));
+    get = () => ta.value;
   } else {
     const inp = h('input', { type: 'text', class: 'q-input', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', maxlength: '200', value: value || '',
       'aria-label': '답 입력', placeholder: item.type === 'NUMERIC' ? '예) -1/2, 0.5, 3' : '답을 입력하세요',
@@ -155,7 +161,7 @@ function itemBody(item, value, onChange, onEnter) {
   return { el: wrap, get };
 }
 
-function itemMeta(item) {
+export function itemMeta(item) {
   return h('div', { class: 'q-meta' }, item.stage ? badge(item.stage) : null, badge(item.unit, 'subject'), item.prereq ? h('span', { class: 'muted small', text: '선수 개념: ' + item.prereq }) : null);
 }
 

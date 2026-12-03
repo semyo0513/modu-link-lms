@@ -789,3 +789,110 @@ test('교사: 학생 자율 학습 현황(코드명) · 담당 학급만', () =>
   const t2 = login('teacher2@demo.link');
   ok(env.call('self.classSummary', { class_id: 'DEMO-C2' }, t2));
 });
+
+// ---------------------------------------------------------------- v2.2 활동
+test('활동: 목록(교사 통계·학생 진행) · 초안 숨김 · 끝나기 전 정답 없음 · 재도전 한도 · 재전송 1건 · 마감 후 거부', () => {
+  const { env, login } = fullDemo();
+  const t1 = login('teacher1@demo.link');
+  const tl = ok(env.call('activity.list', {}, t1));
+  assert.ok(tl.length >= 8 && tl.every((a) => a.class_id === 'DEMO-C1'), '담당 학급 활동만');
+  const a5 = tl.find((a) => a.activity_id === 'DEMO-A5');
+  assert.equal(a5.state, 'OPEN');
+  assert.equal(a5.stats.students, 30);
+  assert.ok(a5.stats.submitted >= 10 && a5.stats.submitted < 30, '일부는 아직 미제출');
+  assert.ok(a5.stats.first_rate > 0 && a5.stats.first_rate <= a5.stats.final_rate);
+  assert.ok(tl.find((a) => a.activity_id === 'DEMO-A6').stats.pending_review > 0, '서술 확인 대기');
+
+  const s1 = login('student01@demo.link');
+  const sl = ok(env.call('activity.list', {}, s1));
+  assert.ok(!sl.some((a) => a.status === 'DRAFT'), '초안은 학생에게 안 보임');
+  assert.ok(sl.some((a) => a.class_id === 'DEMO-C2'), '영어 활동도 보임');
+  assert.equal(sl[0].state, 'OPEN', '진행 중부터');
+  fail(env.call('activity.get', { activity_id: 'DEMO-A8' }, s1), 'NOT_FOUND');
+  const home = ok(env.call('home', {}, s1));
+  assert.ok(home.todo.some((t) => t.activity_id === 'DEMO-A5'), '홈 해야 할 활동');
+
+  const g = ok(env.call('activity.get', { activity_id: 'DEMO-A5' }, s1));
+  assert.equal(g.items.length, 3);
+  assert.ok(g.items.every((it) => it.attempts === 0 && it.answer === undefined && it.explanation === undefined), '정답·해설 없음');
+  const raw = JSON.stringify(g);
+  assert.ok(!/"answer"|"hints"/.test(raw));
+
+  const it = g.items[0];
+  const max = it.max;
+  assert.equal(max, 3, '처음 1번 + 재도전 2번');
+  // 틀린 답을 max번 → 끝나면 정답 공개, 더 내면 거부
+  let r;
+  for (let i = 0; i < max; i++) r = ok(env.call('activity.submit', { activity_id: 'DEMO-A5', item_id: it.item_id, response: '999999', client_event_id: 'w' + i }, s1));
+  assert.equal(r.is_correct, false);
+  assert.equal(r.finished, true);
+  assert.ok(r.answer, '기회를 다 쓰면 정답 공개');
+  fail(env.call('activity.submit', { activity_id: 'DEMO-A5', item_id: it.item_id, response: '1', client_event_id: 'w9' }, s1), 'INVALID');
+  // 재전송은 1건으로
+  const before = env.sheetRows('Attempts').length;
+  r = ok(env.call('activity.submit', { activity_id: 'DEMO-A5', item_id: it.item_id, response: '999999', client_event_id: 'w0' }, s1));
+  assert.equal(r.duplicate, true);
+  assert.equal(env.sheetRows('Attempts').length, before);
+  // 맞히면 끝(정답 공개), 다시 내면 거부
+  const it2 = g.items[1];
+  const ans = env.sheetRows('Items').filter((x) => x.item_id === it2.item_id).pop().answer.split('|')[0];
+  r = ok(env.call('activity.submit', { activity_id: 'DEMO-A5', item_id: it2.item_id, response: ans, client_event_id: 'c1' }, s1));
+  assert.equal(r.is_correct, true);
+  assert.equal(r.attempts, 1);
+  fail(env.call('activity.submit', { activity_id: 'DEMO-A5', item_id: it2.item_id, response: ans, client_event_id: 'c2' }, s1), 'INVALID');
+  // 출구 확인은 힌트 없음
+  const exit = ok(env.call('activity.get', { activity_id: 'DEMO-A7' }, s1));
+  assert.ok(exit.items.every((x) => x.hints_count === 0));
+  fail(env.call('activity.hint', { activity_id: 'DEMO-A7', item_id: exit.items[0].item_id, level: 1 }, s1), 'INVALID');
+  // 교사가 마감하면 제출 거부
+  ok(env.call('activity.status', { activity_id: 'DEMO-A5', status: 'CLOSED' }, t1));
+  fail(env.call('activity.submit', { activity_id: 'DEMO-A5', item_id: g.items[2].item_id, response: '1', client_event_id: 'x1' }, s1), 'INVALID');
+  assert.equal(ok(env.call('activity.get', { activity_id: 'DEMO-A5' }, s1)).state, 'CLOSED');
+  // 다른 학급 교사 권한
+  const t3 = login('teacher3@demo.link');
+  fail(env.call('activity.results', { activity_id: 'DEMO-A5' }, t3), 'FORBIDDEN');
+  fail(env.call('activity.status', { activity_id: 'DEMO-A5', status: 'OPEN' }, t3), 'FORBIDDEN');
+});
+
+test('활동: 만들기 검사 · 제출 현황(학생×문항, 코드명) · 서술 확인 → 학생에게 피드백', () => {
+  const { env, login } = fullDemo();
+  const t1 = login('teacher1@demo.link');
+  const items = ok(env.call('items.list', {}, t1));
+  const math = items.filter((x) => x.status === 'PUBLISHED' && x.subject_name === '수학' && x.type !== 'ESSAY');
+  const eng = items.find((x) => x.status === 'PUBLISHED' && x.subject_name === '영어');
+  const draft = items.find((x) => x.status === 'DRAFT');
+  const base = { class_id: 'DEMO-C1', title: '새 연습', kind: 'PRACTICE', retry_max: 1, status: 'OPEN' };
+  fail(env.call('activity.save', Object.assign({}, base, { item_ids: [] }), t1), 'INVALID');
+  fail(env.call('activity.save', Object.assign({}, base, { item_ids: [eng.item_id] }), t1), 'INVALID');
+  if (draft) fail(env.call('activity.save', Object.assign({}, base, { item_ids: [draft.item_id] }), t1), 'INVALID');
+  fail(env.call('activity.save', Object.assign({}, base, { item_ids: [math[0].item_id], open_at: '2026-12-10T00:00:00Z', close_at: '2026-12-09T00:00:00Z' }), t1), 'INVALID');
+  fail(env.call('activity.save', Object.assign({}, base, { class_id: 'DEMO-C2', item_ids: [eng.item_id] }), t1), 'FORBIDDEN');
+  const saved = ok(env.call('activity.save', Object.assign({}, base, { item_ids: [math[0].item_id, math[1].item_id] }), t1));
+  const id = saved.activity_id;
+  const s2 = login('student02@demo.link');
+  assert.ok(ok(env.call('activity.list', {}, s2)).some((a) => a.activity_id === id));
+  ok(env.call('activity.submit', { activity_id: id, item_id: math[0].item_id, response: '999999', client_event_id: 'n1' }, s2));
+  fail(env.call('activity.save', Object.assign({}, base, { activity_id: id, item_ids: [math[2].item_id] }), t1), 'INVALID');
+  ok(env.call('activity.save', Object.assign({}, base, { activity_id: id, title: '이름만 바꿈', item_ids: [math[0].item_id, math[1].item_id] }), t1));
+
+  // 제출 현황
+  const res = ok(env.call('activity.results', { activity_id: 'DEMO-A6' }, t1));
+  assert.equal(res.students.length, 30);
+  assert.ok(!/@demo\.link|예시학생/.test(JSON.stringify(res)), '이름·이메일 없이 코드만');
+  assert.ok(res.not_submitted.length >= 1);
+  const pend = res.reviews.find((r) => r.review_status === 'PENDING');
+  assert.ok(pend, '확인 대기 서술');
+  assert.equal(res.reviews[0].review_status, 'PENDING', '대기 먼저');
+  ok(env.call('activity.review', { attempt_id: pend.attempt_id, feedback: '수직선 그림이 좋아요', is_correct: true }, t1));
+  const res2 = ok(env.call('activity.results', { activity_id: 'DEMO-A6' }, t1));
+  assert.equal(res2.reviews.find((r) => r.attempt_id === pend.attempt_id).review_status, 'DONE');
+  // 그 학생이 피드백을 봄
+  const acct = env.sheetRows('Accounts').find((a) => a.student_code === pend.code);
+  const sx = login(acct.email);
+  const mine = ok(env.call('activity.get', { activity_id: 'DEMO-A6' }, sx)).items[0];
+  assert.equal(mine.review_status, 'DONE');
+  assert.equal(mine.feedback, '수직선 그림이 좋아요');
+  // 학생은 결과·확인 불가
+  fail(env.call('activity.results', { activity_id: 'DEMO-A6' }, sx), 'FORBIDDEN');
+  fail(env.call('activity.review', { attempt_id: pend.attempt_id, feedback: 'x' }, sx), 'FORBIDDEN');
+});

@@ -57,7 +57,14 @@ function render(box, d) {
           h('a', { class: 'btn primary', href: '#/learn' }, icon('spark', 18), '연습 문제 풀기'),
           h('a', { class: 'btn', href: '#/learn' }, icon('target', 18), '나의 진단')))));
     blocks.push(h('div', { class: 'grid two' },
-      h('div', { class: 'card' }, h('h2', { class: 'card-title', text: '해야 할 활동' }), empty('지금은 할 활동이 없습니다', '선생님이 활동을 열면 여기에 나타납니다.')),
+      h('div', { class: 'card', 'data-testid': 'todo' }, h('div', { class: 'card-head' }, h('h2', { class: 'card-title', text: '해야 할 활동' }), h('a', { class: 'small', href: '#/activities', text: '모두 보기' })),
+        d.todo && d.todo.length
+          ? h('ul', { class: 'list' }, d.todo.map((t) => h('li', { class: 'list-row' },
+            h('a', { class: 'list-main todo-link', href: '#/activities/' + encodeURIComponent(t.activity_id) },
+              h('strong', { text: t.title }),
+              h('span', { class: 'muted small', text: t.class_title + ' · ' + t.done + '/' + t.total + '문항' + (t.close_at ? ' · 마감 ' + fmtTime(t.close_at) : '') })),
+            badge(t.done ? '이어 하기' : '시작', t.done ? 'st-pending' : 'st-approved'))))
+          : empty('지금은 할 활동이 없습니다', '선생님이 활동을 열면 여기에 나타납니다.')),
       noticeCard()));
     blocks.push(h('div', { class: 'card' },
       h('h2', { class: 'card-title', text: '내 수업' }),

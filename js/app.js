@@ -12,6 +12,7 @@ import { adminView } from './features/admin.js';
 import { checkView } from './features/check.js';
 import { seatEditorView, seatsDirty } from './features/seats.js';
 import { learnView, practiceView, diagView, reportView } from './features/learn.js';
+import { activitiesView, activityView } from './features/activities.js';
 
 const APP_NAME = (window.LINK_CONFIG && window.LINK_CONFIG.APP_NAME) || '모두의 이음';
 document.title = APP_NAME;
@@ -155,7 +156,8 @@ route('/learn/practice/:sid/:unit', needAuth((p) => practiceView(ctx, p.sid, 'un
 route('/learn/wrong/:sid', needAuth((p) => practiceView(ctx, p.sid, 'wrong'), ['STUDENT']));
 route('/learn/diag/:sid', needAuth((p) => diagView(ctx, p.sid), ['STUDENT']));
 route('/learn/report/:tid', needAuth((p) => reportView(ctx, p.tid), ['STUDENT']));
-route('/activities', needAuth(() => shell('/activities', later('활동', '3차', '문항은행·활동 만들기·학생 풀이가 이 화면에 들어옵니다.'))));
+route('/activities', needAuth(() => activitiesView(ctx)));
+route('/activities/:id', needAuth((p) => activityView(ctx, p.id)));
 route('/insights', needAuth(() => shell('/insights', later('분석', '4차', '구간 히트맵·신호/태그 막대·학생 타임라인 등이 들어옵니다.')), ['SUPER', 'TEACHER']));
 route('/admin', needAuth(() => go(store.state.user.role === 'SUPER' ? '/admin/pending' : '/admin/items'), ['SUPER', 'TEACHER']));
 route('/admin/:tab', needAuth((p) => adminView(ctx, p.tab), ['SUPER', 'TEACHER']));

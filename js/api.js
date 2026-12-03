@@ -60,6 +60,9 @@ export async function call(action, payload = {}, { timeout = 25000, retries = 0 
       const err = (res && res.error) || { code: 'BAD_RESPONSE', message: '알 수 없는 응답' };
       reqEnd(true, Math.round(performance.now() - t0));   // 서버와는 연결됨(요청만 거부)
       if (err.code === 'AUTH') authListeners.forEach((fn) => fn(err));
+      if (err.code === 'UNKNOWN_ACTION') {
+        throw new ApiError(err.code, '서버(Code.gs)가 이전 버전이라 이 기능을 아직 모릅니다. Apps Script에 새 Code.gs를 붙여 넣고 배포 관리 → 편집 → 새 버전으로 다시 배포해 주세요. (' + err.message + ')');
+      }
       throw new ApiError(err.code, err.message);
     } catch (e) {
       if (e.code === 'NETWORK' || e.code === 'TIMEOUT' || e.code === 'BAD_RESPONSE') reqEnd(false, null, e);

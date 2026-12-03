@@ -761,3 +761,114 @@ test('스스로 학습(학생 휴대폰): 대시보드 → 단원 연습(힌트�
     srv.close();
   }
 });
+
+test('활동: 학생(휴대폰) 홈 해야 할 활동 → 풀이(재도전·정답 공개) · 출구 확인 안내 → 교사(PC) 목록·제출 현황·서술 확인·새 활동', { timeout: 180000 }, async () => {
+  const env = createEnv();
+  env.ctx.setup();
+  const owner = env.sheetRows('Accounts')[0];
+  const tok0 = env.call('login', { email: owner.email, password: owner.temp_pw }).data.token;
+  const tok = env.call('setPassword', { newPassword: 'SuperPass#2026' }, tok0).data.token;
+  env.call('seedDemo', { test_password: 'demo-1234' }, tok);
+  const srv = await serve();
+  const base = `http://127.0.0.1:${srv.address().port}/`;
+  const browser = await chromium.launch();
+  const stats = { requests: 0, dialogs: 0, errors: [] };
+  const bank = {};
+  env.sheetRows('Items').forEach((r) => { bank[r.item_id] = r; });
+  try {
+    const page = await (await browser.newContext({ viewport: { width: 360, height: 740 }, isMobile: true, hasTouch: true, locale: 'ko-KR', timezoneId: 'Asia/Seoul' })).newPage();
+    await wire(page, env, stats);
+    await page.goto(base);
+    await page.getByLabel('이메일').fill('student01@demo.link');
+    await page.getByLabel('비밀번호').fill('demo-1234');
+    await page.getByRole('button', { name: '로그인' }).click();
+    const todo = page.getByTestId('todo');
+    await todo.getByText('연습: 일차방정식 계단').waitFor();
+    assert.equal(await todo.getByText('월 확인').count(), 0, '초안은 안 보임');
+    await todo.getByRole('link', { name: /연습: 일차방정식 계단/ }).click();
+    await page.getByRole('heading', { name: '연습: 일차방정식 계단' }).waitFor();
+    assert.equal(await page.locator('.q-card').count(), 3);
+    let body = await page.locator('body').innerText();
+    assert.ok(!/정답 /.test(body), '풀기 전 정답 없음');
+    const answer = async (card, item, v) => {
+      if (item.type === 'CHOICE') await card.locator('.q-choice[data-k="' + v + '"]').click();
+      else await card.getByLabel('답 입력').fill(v);
+      await card.getByRole('button', { name: /제출/ }).click();
+    };
+    // 1번: 틀린 답 3번 → 기회 소진, 정답 공개
+    const c1 = page.locator('.q-card').nth(0);
+    const i1 = bank[await c1.getAttribute('data-item')];
+    const wrong = i1.type === 'CHOICE' ? (i1.answer === '1' ? '2' : '1') : '999';
+    await answer(c1, i1, wrong);
+    await c1.getByText('다시 도전할 수 있어요 (1/3)').waitFor();
+    await answer(c1, i1, wrong);
+    await c1.getByText('(2/3)').waitFor();
+    await answer(c1, i1, wrong);
+    await c1.getByText('도전 기회를 다 썼어요').waitFor();
+    await c1.locator('.answer-box').waitFor();
+    assert.equal(await c1.getByRole('button', { name: /제출/ }).isVisible(), false);
+    // 2번: 한 번에 맞힘
+    const c2 = page.locator('.q-card').nth(1);
+    const i2 = bank[await c2.getAttribute('data-item')];
+    await answer(c2, i2, i2.type === 'CHOICE' ? i2.answer : String(i2.answer).split('|')[0]);
+    await c2.getByText('한 번에 맞혔어요!').waitFor();
+    await page.getByTestId('act-progress').getByText('끝낸 문항 2/3').waitFor();
+    await noHScroll(page);
+    await shot(page, '40-activity-solve');
+    const mine = env.sheetRows('Attempts').filter((a) => a.activity_id === 'DEMO-A5' && a.student_code === env.sheetRows('Accounts').find((x) => x.email === 'student01@demo.link').student_code);
+    assert.equal(mine.length, 4);
+    // 활동 목록 → 출구 확인(힌트 없음, 성적 미반영 안내)
+    await page.getByRole('link', { name: '활동', exact: true }).first().click();
+    await page.getByRole('heading', { name: '선생님이 낸 활동' }).waitFor();
+    await page.getByRole('heading', { name: '지난 활동' }).waitFor();
+    await shot(page, '41-activity-list-student');
+    await page.locator('[data-activity="DEMO-A7"]').click();
+    await page.getByText('성적에 반영하지 않습니다').waitFor();
+    assert.equal(await page.getByRole('button', { name: /힌트/ }).count(), 0);
+
+    // 교사(PC)
+    const tp = await (await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: 'ko-KR', timezoneId: 'Asia/Seoul' })).newPage();
+    await wire(tp, env, stats);
+    await tp.goto(base);
+    await tp.getByLabel('이메일').fill('teacher1@demo.link');
+    await tp.getByLabel('비밀번호').fill('demo-1234');
+    await tp.getByRole('button', { name: '로그인' }).click();
+    await tp.getByRole('heading', { name: '담당 학급' }).waitFor();
+    await tp.goto(base + '#/activities');
+    await tp.getByRole('heading', { name: '활동 · 제출 현황' }).waitFor();
+    assert.ok(await tp.locator('.act-card').count() >= 8);
+    await tp.locator('[data-activity="DEMO-A8"]').getByText('초안').waitFor();
+    await shot(tp, '42-activity-list-teacher');
+    await tp.locator('[data-activity="DEMO-A6"]').getByRole('link', { name: '제출 현황' }).click();
+    await tp.getByRole('heading', { name: '학생별' }).waitFor();
+    assert.equal(await tp.locator('.act-grid tbody tr').count(), 30);
+    body = await tp.locator('body').innerText();
+    assert.ok(!body.includes('예시학생'), '보호 모드에서 실명 없음');
+    const pend = tp.locator('.review-row.pending').first();
+    const n0 = await tp.locator('.review-row.pending').count();
+    assert.ok(n0 >= 1);
+    await pend.getByLabel('피드백').fill('설명이 분명해요');
+    await pend.getByRole('button', { name: '확인(잘함)' }).click();
+    await tp.getByText('확인했습니다').waitFor();
+    await tp.waitForFunction((n) => document.querySelectorAll('.review-row.pending').length === n - 1, n0);
+    await shot(tp, '43-activity-results');
+    // 새 활동
+    await tp.getByRole('link', { name: '활동', exact: true }).first().click();
+    await tp.getByRole('button', { name: '새 활동' }).click();
+    const dlg = tp.getByRole('dialog');
+    await dlg.getByLabel('활동 이름').fill('연습: 오늘 배운 것');
+    await dlg.locator('.pick-row input').nth(0).check();
+    await dlg.locator('.pick-row input').nth(1).check();
+    await dlg.getByText('고른 문항 2개').waitFor();
+    await dlg.getByRole('button', { name: '저장' }).click();
+    await tp.getByText('활동을 저장했습니다').waitFor();
+    await tp.locator('.act-card', { hasText: '연습: 오늘 배운 것' }).waitFor();
+    assert.ok(env.sheetRows('Activities').some((a) => a.title === '연습: 오늘 배운 것' && a.status === 'OPEN'));
+
+    assert.equal(stats.dialogs, 0);
+    assert.deepEqual(stats.errors.filter((e) => !/favicon/.test(e)), [], '콘솔 오류 없음');
+  } finally {
+    await browser.close();
+    srv.close();
+  }
+});
